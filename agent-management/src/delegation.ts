@@ -28,7 +28,8 @@ function resultsText(state: State, delegations: Delegation[], { full = false } =
   let budget = DELIVERY_BUDGET_BYTES;
   return ["Delegated work settled:", ...delegations.map(d => {
     const head = "- " + nameOf(state, d.assigneeAgentId) + " · task " + d.id + " · ";
-    const [label, body] = d.status === "done" ? ["delivered", d.reply || ""] : [d.status, d.error || ""];
+    const [label, rawBody] = d.status === "done" ? ["delivered", d.reply || ""] : [d.status, d.error || ""];
+    const body = stripTransportBannerLines(rawBody);
     const size = utf8Length(body);
     const room = Math.min(REPORT_PREVIEW_BYTES, budget);
     if (full || size <= room) {
@@ -41,6 +42,13 @@ function resultsText(state: State, delegations: Delegation[], { full = false } =
     budget -= utf8Length(preview);
     return head + label + ": " + preview + "\n  [truncated · " + pointer + "]";
   })].join("\n");
+}
+
+// A member session's captured reply may open with transport banner lines (for
+// example "> gateway -> model") that describe routing, not report content.
+// Drop consecutive banner lines at the head; keep everything else byte-identical.
+function stripTransportBannerLines(text: string) {
+  return text.replace(/^(?:> [^\n]* -> [^\n]*\n)+/, "");
 }
 
 // The opening of text within maxBytes of UTF-8, ending at a line break when one fits.
