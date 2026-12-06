@@ -669,6 +669,9 @@ export function createCliInputActions({
   function handleQuestionInput(session, key) {
     const modified = key.ctrl || key.alt;
     const qs = session.questionState;
+    // Any interaction other than ESC cancels a pending skip confirmation, so
+    // a stray second ESC after navigating or typing cannot complete a skip.
+    if (key.name !== "escape") session.escSkipArmed = null;
     const refreshPrompt = () => {
       session.question = session.syncPrompt ? session.syncPrompt() : session.question;
     };

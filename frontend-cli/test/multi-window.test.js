@@ -114,8 +114,21 @@ test("answering or skipping a question in one window updates another window and 
   second.key("ask again\r");
   await second.visible("Deploy to staging?");
   await first.visible("Deploy to staging?");
+  // A single ESC only arms the skip: the menu stays open with a hint and the
+  // answer is not discarded.
   second.key("\x1b");
-  await new Promise(r => setTimeout(r, 120));
+  const armed = await second.visible("Press ESC again to skip");
+  assert.match(armed, /Deploy to staging\?/, "single ESC keeps the question open");
+  assert.doesNotMatch(armed, /A: \(no answer\)/, "single ESC does not skip");
+  // Any other key cancels the pending confirmation, so the next ESC re-arms
+  // instead of skipping.
+  second.key("\x1b[B");
+  await new Promise(r => setTimeout(r, 150));
+  second.key("\x1b");
+  let navScreen = "";
+  for (let i = 0; i < 10; i++) { await new Promise(r => setTimeout(r, 60)); navScreen = await second.screen(); if (navScreen.includes("A: (no answer)")) break; }
+  assert.doesNotMatch(navScreen, /A: \(no answer\)/, "navigation cancels the armed skip");
+  assert.match(navScreen, /Deploy to staging\?/, "question still open after navigation + single ESC");
   second.key("\x1b");
   const secondAfterSkip = await second.visible("CONTINUED_AFTER_SKIP");
   assert.match(secondAfterSkip, /A: \(no answer\)/);

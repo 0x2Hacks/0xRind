@@ -1257,6 +1257,46 @@ test("status helpers render question and errors", () => {
   assert.equal(errorLine(""), "⊘ Turn failed");
 });
 
+test("CJK questions and answers wrap by display width instead of clipping", () => {
+  const q = questionText(
+    { question: "这份意图理解陈述是否准确表达了你的投研思路？签收后我立即开跑零计费预检并回执结果".repeat(2) },
+    80,
+  );
+  assert.ok(!q.includes("..."), "long CJK question wraps instead of clipping");
+  assert.ok(q.includes("\n"), "long CJK question spans multiple lines");
+  const qLines = q.split("\n").filter(Boolean);
+  assert.ok(qLines.length >= 2, "wrapping actually happened");
+  assert.ok(qLines.every(line => line.replace(/\s/g, "").length <= 42), "wrapped lines stay within the width budget");
+
+  const a = questionAnswerText(
+    { questions: [{ question: "选择对齐口径？" }] },
+    [["双边对齐（含滑点与费后口径，覆盖全部品种与组合层级）".repeat(3)]],
+    false,
+    80,
+  );
+  assert.ok(!a.includes("..."), "long CJK answer wraps instead of clipping");
+  assert.ok(a.replace(/\s/g, "").includes("双边对齐（含滑点与费后口径，覆盖全部品种与组合层级）"), "full CJK answer survives wrapping");
+});
+
+test("multi-question rendering keeps long CJK questions and answers", () => {
+  const out = questionAnswerText(
+    {
+      questions: [
+        { header: "口径", question: "回测与实盘的对齐口径是否一致？滑点与费后口径是否纳入对齐基线？".repeat(2) },
+        { header: "范围", question: "适用品种范围？" },
+      ],
+    },
+    [["纳入滑点与费后口径，覆盖股票与期货两池"], ["股指", "商品"]],
+    false,
+    80,
+  );
+  assert.ok(!out.includes("..."), "multi-question CJK content wraps instead of clipping");
+  assert.ok(out.includes("\n"), "multi-question output spans multiple lines");
+  const compact = out.replace(/\s/g, "");
+  assert.ok(compact.includes("股指,商品"), "short answers preserved");
+  assert.ok(compact.includes("纳入滑点与费后口径，覆盖股票与期货两池"), "long CJK answer survives wrapping");
+});
+
 test("choiceMenuText marks the selected option", () => {
   assert.equal(
     choiceMenuText(["A", "B"], 1),
