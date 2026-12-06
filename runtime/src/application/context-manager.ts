@@ -12,7 +12,10 @@ import {
   type ModelCompletion,
 } from "../domain/models.js";
 import { imageBudgetExceeded } from "../infrastructure/images.js";
-import type { JsonlSessionStore } from "../infrastructure/persistence/session-store.js";
+import {
+  CONTEXT_RECORD_KINDS,
+  type JsonlSessionStore,
+} from "../infrastructure/persistence/session-store.js";
 import type { TaskJournal } from "../infrastructure/persistence/task-journal.js";
 import { renderAvailableSkills } from "../infrastructure/skills.js";
 import { buildCompactPrompt } from "../prompts.js";
@@ -375,8 +378,9 @@ export class CompactionHandoffBuilder {
     previousHandoff: string,
     messages: readonly Record<string, unknown>[],
     toolLines: readonly string[],
+    realUsers?: readonly string[],
   ): string {
-    const lastUser = CompactionHandoffBuilder.lastContent(messages, "user");
+    const pinnedUsers = realUsers ?? CompactionHandoffBuilder.realUserContents(messages);
     const lastAssistant = CompactionHandoffBuilder.lastContent(messages, "assistant");
     const lines: string[] = [
       "Context compacted.",
@@ -385,8 +389,15 @@ export class CompactionHandoffBuilder {
     if (previousHandoff) {
       lines.push("", "Previous compact handoff:", this.excerpt(previousHandoff));
     }
-    if (lastUser) {
-      lines.push("", "Latest user message:", this.excerpt(lastUser));
+    if (pinnedUsers.length > 0) {
+      const pinned = pinnedUsers.slice(-3);
+      lines.push(
+        "",
+        pinned.length < pinnedUsers.length
+          ? `User's original requests (verbatim, latest ${pinned.length} of ${pinnedUsers.length}; earlier omitted):`
+          : "User's original requests (verbatim):",
+        ...pinned.map(text => `<user_request>\n${this.excerpt(text)}\n</user_request>`),
+      );
     }
     if (lastAssistant) {
       lines.push("", "Latest assistant message:", this.excerpt(lastAssistant));
@@ -479,6 +490,31 @@ export class CompactionHandoffBuilder {
     if (!handoff || typeof handoff !== "object") return "";
     const content = (handoff as Record<string, unknown>).content;
     return typeof content === "string" ? content : "";
+  }
+
+  static realUserContents(messages: readonly Record<string, unknown>[]): string[] {
+    const texts: string[] = [];
+    for (const message of messages) {
+      if (message.role !== "user") continue;
+      const meta = (message._rind_meta || message.meta) as Record<string, unknown> | undefined;
+      const kind =
+        meta && typeof meta === "object" && !Array.isArray(meta)
+          ? String(meta.kind || "")
+          : "";
+      if (kind && CONTEXT_RECORD_KINDS.has(kind)) continue;
+      if (typeof message.content !== "string") continue;
+      const trimmed = message.content.trim();
+      if (!trimmed) continue;
+      if (message.content === COMPACT_CONTINUATION_USER_CONTENT) continue;
+      if (
+        trimmed.startsWith("<runtime_notification") ||
+        trimmed.startsWith('{"runtime_notification":')
+      ) {
+        continue;
+      }
+      texts.push(message.content);
+    }
+    return texts;
   }
 
   private static lastContent(messages: readonly Record<string, unknown>[], role: string): string {
@@ -757,7 +793,8 @@ export class CompactionService {
     const previousHandoff = CompactionHandoffBuilder.previousHandoff(options?.previousCompaction);
     const toolIds = handoffBuilder.collectToolCallIds(corpusMessages);
     const toolLines = handoffBuilder.renderToolLines(toolIds, toolRecords);
-    const handoff = handoffBuilder.render(previousHandoff, corpusMessages, toolLines);
+    const realUsers = CompactionHandoffBuilder.realUserContents(sourceMessages);
+    const handoff = handoffBuilder.render(previousHandoff, corpusMessages, toolLines, realUsers);
 
     const source = {
       message_start_index: sourceStart,
@@ -2081,11 +2118,13 @@ export class TaskNotifications {
       }));
       await session.persistMessage(
         "user",
-        JSON.stringify({
-          runtime_notification: "task_completed",
-          facts,
-          untrusted_process_output: untrusted,
-        }),
+        `<runtime_notification kind="task_completed">\n` +
+          JSON.stringify({
+            runtime_notification: "task_completed",
+            facts,
+            untrusted_process_output: untrusted,
+          }) +
+          `\n</runtime_notification>`,
         {
           meta: {
             kind: "task_notification",

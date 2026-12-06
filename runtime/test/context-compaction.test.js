@@ -824,3 +824,85 @@ test("context estimates track nested mutations and include tool schemas in press
   assert.equal(snapshot.estimated_total, context.stats.estimated_input_tokens);
   assert.equal(context.stats.tool_schema_tokens, estimator.estimateToolSchemas(schemas));
 });
+
+
+test("compactAsync pins real user requests from persisted metadata and excludes notifications and team deliveries", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-compact-pin-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+
+  // Persist 4 real user requests interspersed with machine-injected user-role messages
+  await store.persistMessage("user", "First oldest requirement that should be omitted beyond latest 3");
+  await store.persistMessage("assistant", "Ack 1");
+  await store.persistMessage("user", "请保持策略口径双边一致，不要改动实盘目录");
+  await store.persistMessage("assistant", "Ack 2");
+  await store.persistMessage(
+    "user",
+    "Delegated work settled: member-a finished report",
+    { meta: { kind: "team_delivery" } },
+  );
+  await store.persistMessage("user", "第二步做回测与实盘对齐验证");
+  await store.persistMessage("assistant", "Ack 3");
+  await store.persistMessage(
+    "user",
+    "Continue active goal checkpoint",
+    { meta: { kind: "goal_checkpoint" } },
+  );
+  await store.persistMessage("user", "第三步输出汇总表并附带风险提示");
+  await store.persistMessage("assistant", "Ack 4");
+  // Latest user-role messages are machine notifications (both tagged and legacy raw JSON) + team_delivery
+  await store.persistMessage(
+    "user",
+    JSON.stringify({ runtime_notification: "task_completed", facts: [{ task_id: "legacy-1" }] }),
+    { meta: { kind: "task_notification", event_ids: ["ev-legacy"] } },
+  );
+  await store.persistMessage(
+    "user",
+    `<runtime_notification kind="task_completed">\n${JSON.stringify({ runtime_notification: "task_completed", facts: [{ task_id: "tagged-2" }] })}\n</runtime_notification>`,
+    { meta: { kind: "task_notification", event_ids: ["ev-tagged"] } },
+  );
+  await store.persistMessage(
+    "user",
+    "Delegated work settled: trailing noise receipt",
+    { meta: { kind: "team_delivery" } },
+  );
+
+  const manager = new ContextManager();
+  const built = await manager.buildMessagesAsync(store, { includeSkillCatalog: false });
+
+  // Capture the LLM compact prompt and force fallback to deterministic_fallback
+  let seenPromptMessages = null;
+  const failingClient = {
+    async create(messages) {
+      seenPromptMessages = messages;
+      throw new ProviderError("forced fallback for deterministic handoff verification");
+    },
+  };
+
+  const compaction = new CompactionService();
+  const record = await compaction.compactAsync(
+    store,
+    built.internal_messages,
+    failingClient,
+    { reason: "manual", phase: "manual", contextStats: { context_window_tokens: 32000 } },
+  );
+
+  // 1. Verify LLM compact prompt includes verbatim user-request requirement and runtime_notification exclusion
+  assert.ok(Array.isArray(seenPromptMessages) && seenPromptMessages.length >= 2);
+  assert.match(String(seenPromptMessages[0].content), /<runtime_notification>/);
+  assert.match(String(seenPromptMessages[1].content), /User's original requests \(verbatim quotes/);
+
+  // 2. Verify deterministic fallback handoff pins ONLY the latest 3 real user requests verbatim
+  assert.equal(record.strategy, "deterministic_fallback");
+  const handoff = String(record.handoff_message.content);
+  assert.match(handoff, /latest 3 of 4; earlier omitted/);
+  assert.match(handoff, /<user_request>\n请保持策略口径双边一致，不要改动实盘目录\n<\/user_request>/);
+  assert.match(handoff, /<user_request>\n第二步做回测与实盘对齐验证\n<\/user_request>/);
+  assert.match(handoff, /<user_request>\n第三步输出汇总表并附带风险提示\n<\/user_request>/);
+  assert.doesNotMatch(handoff, /First oldest requirement/);
+  assert.doesNotMatch(handoff, /runtime_notification/);
+  assert.doesNotMatch(handoff, /Delegated work settled/);
+  assert.doesNotMatch(handoff, /Continue active goal checkpoint/);
+});
