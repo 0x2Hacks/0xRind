@@ -1227,7 +1227,10 @@ test("status helpers render question and errors", () => {
     questionText({ question: "Explain" }),
     "  Q: Explain",
   );
-  assert.match(questionText({ question: "q".repeat(120) }), /^  Q: q{73}\.\.\.$/);
+  const wrapped = questionText({ question: "q".repeat(120) }, 80);
+  assert.ok(!wrapped.includes("..."), "long questions wrap instead of clipping");
+  assert.ok(wrapped.includes("\n"), "long question spans multiple lines");
+  assert.equal(wrapped.replace(/\s/g, "").length, 122); // "Q:" + all 120 chars preserved
   assert.equal(
     questionAnswerText({ questions: [{ question: "Pick one" }] }, [["Fast (Recommended)"]]),
     ["  Q: Pick one", "  A: Fast"].join("\n"),
@@ -1277,7 +1280,7 @@ test("questionMenuFrame shows the active option description and custom entry", (
   );
   assert.match(questionMenuFrame([], 0).text, /Type your own answer/);
   assert.match(questionMenuFrame([], 0).text, /press Tab to type/);
-  assert.match(questionMenuFrame([], 0).text, /↑↓ select · enter confirm · esc skip/);
+  assert.match(questionMenuFrame([], 0).text, /↑↓ select · enter confirm · esc esc skip/);
 });
 
 test("questionMenuFrame renders custom input in its option row", () => {

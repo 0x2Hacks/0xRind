@@ -921,7 +921,7 @@ export function questionMenuFrame(
   const lines = [];
   if (steps.length > 1) {
     const stepPills = steps.map((s) => {
-      const tag = `${s.index + 1}. ${clipSingleLine(s.label, 18)}`;
+      const tag = `${s.index + 1}. ${clipSingleLine(s.label, 28)}`;
       if (s.active) return accent(bold(`› ${s.done ? "✓ " : ""}${tag} ‹`));
       if (s.done) return `${green("✓")} ${dim(tag)}`;
       return dim(tag);
@@ -1003,7 +1003,7 @@ export function questionMenuFrame(
   const hints = ["↑↓ select"];
   if (multiple) hints.push("space toggle");
   if (steps.length > 1) hints.push("←→ step");
-  hints.push("enter confirm", "esc skip");
+  hints.push("enter confirm", "esc esc skip");
   lines.push(dim(`    ${hints.join(" · ")}`));
   return { text: `${lines.join("\n")}\n`, cursor };
 }
@@ -1495,22 +1495,30 @@ export function errorLine(error) {
     : `${red("⊘")} ${bold("Turn failed")}`;
 }
 
-export function questionText(event = {}) {
+export function questionText(event = {}, width = process.stdout.columns || 80) {
   const items = normalizeUserQuestions(event);
+  const wrap = (value) => wrapQuestionLines(value, Math.max(40, width - 6));
   if (items.length <= 1) {
     const prompt = items[0]?.question || event.question || "Input required";
-    return `  Q: ${clipSingleLine(prompt, 76)}`;
+    return wrap(prompt)
+      .map((line, idx) => (idx === 0 ? `  Q: ${line}` : `     ${line}`))
+      .join("\n");
   }
   return items
     .map((item, idx) => {
       const head = item.header ? `[${item.header}] ` : "";
-      return `  Q${idx + 1}: ${clipSingleLine(`${head}${item.question}`, 76)}`;
+      const lines = wrap(`${head}${item.question}`);
+      return lines
+        .map((line, lineIdx) => (lineIdx === 0 ? `  Q${idx + 1}: ${line}` : `      ${line}`))
+        .join("\n");
     })
     .join("\n");
 }
 
-export function questionAnswerText(event = {}, answers = [], elsewhere = false) {
+export function questionAnswerText(event = {}, answers = [], elsewhere = false, width = process.stdout.columns || 80) {
   const items = normalizeUserQuestions(event);
+  const wrap = (value) => wrapQuestionLines(value, Math.max(40, width - 6));
+  const contPrefix = (prefix) => " ".repeat(textWidth(stripAnsi(prefix)));
   const normalized = Array.isArray(answers)
     ? normalizeQuestionAnswers(answers, items.length)
     : typeof answers === "string" && answers.trim()
@@ -1518,21 +1526,42 @@ export function questionAnswerText(event = {}, answers = [], elsewhere = false) 
       : [];
   const note = elsewhere ? dim(" (answered in another window)") : "";
   if (items.length <= 1) {
-    const question = clipSingleLine(items[0]?.question || event.question || "Input required", 76);
+    const qPrefix = `  ${dim("Q:")} `;
     const chosen = (normalized[0] || []).map((v) => parseOptionLabel(v).text).join(", ");
-    const value = clipSingleLine(chosen || "(no answer)", 76);
-    return [`  ${dim("Q:")} ${question}`, `  ${chosen ? green("A:") : dim("A:")} ${value}${note}`].join("\n");
+    const aPrefix = `  ${chosen ? green("A:") : dim("A:")} `;
+    const chosenLines = wrap(chosen || "(no answer)");
+    return [
+      ...wrap(items[0]?.question || event.question || "Input required")
+        .map((line, idx) => (idx === 0 ? `${qPrefix}${line}` : `${contPrefix(qPrefix)}${line}`)),
+      ...chosenLines.map((line, idx) => {
+        const suffix = idx === chosenLines.length - 1 ? note : "";
+        return `${idx === 0 ? aPrefix : contPrefix(aPrefix)}${line}${suffix}`;
+      }),
+    ].join("\n");
   }
   if (!normalized.length) {
     const summary = items.map((q, i) => `${i + 1}. ${q.header || clipSingleLine(q.question, 30)}`).join(" · ");
-    return [`  ${dim("Q:")} ${clipSingleLine(summary, 76)}`, `  ${dim("A:")} (no answer)${note}`].join("\n");
+    const qPrefix = `  ${dim("Q:")} `;
+    return [
+      ...wrap(summary).map((line, idx) => (idx === 0 ? `${qPrefix}${line}` : `${contPrefix(qPrefix)}${line}`)),
+      `  ${dim("A:")} (no answer)${note}`,
+    ].join("\n");
   }
   return items
     .map((item, idx) => {
       const label = item.header ? `${item.header} · ${item.question}` : item.question;
       const chosen = (normalized[idx] || []).map((v) => parseOptionLabel(v).text).join(", ") || "—";
       const suffix = idx === items.length - 1 ? note : "";
-      return [`  ${dim(`Q${idx + 1}:`)} ${clipSingleLine(label, 74)}`, `  ${green(" ✓")}  ${clipSingleLine(chosen, 74)}${suffix}`].join("\n");
+      const qPrefix = `  ${dim(`Q${idx + 1}:`)} `;
+      const aPrefix = `  ${green(" ✓")}  `;
+      const chosenLines = wrap(chosen);
+      return [
+        ...wrap(label).map((line, lineIdx) => (lineIdx === 0 ? `${qPrefix}${line}` : `${contPrefix(qPrefix)}${line}`)),
+        ...chosenLines.map((line, lineIdx) => {
+          const tail = lineIdx === chosenLines.length - 1 ? suffix : "";
+          return `${lineIdx === 0 ? aPrefix : contPrefix(aPrefix)}${line}${tail}`;
+        }),
+      ].join("\n");
     })
     .join("\n");
 }

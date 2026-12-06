@@ -19,7 +19,8 @@ function questionModel() {
       const chunk = (delta, finish_reason = null) => "data: " + JSON.stringify({ id: "x", model: "fake", choices: [{ index: 0, delta, finish_reason }] }) + "\n\n";
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       if (last?.role === "tool") {
-        const skipped = String(last.content || "").includes("UserQuestionEmptyAnswer");
+        let skipped = false;
+        try { skipped = JSON.parse(String(last.content || ""))?.data?.skipped === true; } catch {}
         const reply = skipped ? "CONTINUED_AFTER_SKIP" : "GOT_THE_ANSWER";
         response.end(chunk({ role: "assistant", content: reply }) + chunk({}, "stop") + "data: [DONE]\n\n");
         return;
@@ -108,11 +109,13 @@ test("answering or skipping a question in one window updates another window and 
   await first.visible("Worked for");
   await second.visible("Worked for");
 
-  // Skipping with Esc sends an empty answer, does not interrupt the turn, and
-  // lets the model continue after UserQuestionEmptyAnswer.
+  // Skipping with double-Esc confirms the skip, sends an empty answer, does
+  // not interrupt the turn, and the model sees an explicit skipped result.
   second.key("ask again\r");
   await second.visible("Deploy to staging?");
   await first.visible("Deploy to staging?");
+  second.key("\x1b");
+  await new Promise(r => setTimeout(r, 120));
   second.key("\x1b");
   const secondAfterSkip = await second.visible("CONTINUED_AFTER_SKIP");
   assert.match(secondAfterSkip, /A: \(no answer\)/);

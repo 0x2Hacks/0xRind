@@ -746,7 +746,17 @@ export function createCliInputActions({
     }
 
     if (!modified && !key.shift && key.name === "escape") {
-      return completeTtyInput(session, [], false);
+      // A stray ESC must not silently discard answers: require a second
+      // press within 3s to confirm the skip (agent receives a skipped result).
+      const now = Date.now();
+      if (session.escSkipArmed && now - session.escSkipArmed < 3000) {
+        session.escSkipArmed = null;
+        return completeTtyInput(session, [], false);
+      }
+      session.escSkipArmed = now;
+      output.notify?.("Press ESC again to skip this question (agent sees: skipped)");
+      output.redraw();
+      return;
     }
 
     if (!modified && !key.shift && qs.handleNavigation(key)) {
