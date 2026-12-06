@@ -227,8 +227,8 @@ test("multi-question ask_user_question event validation, label badge parsing, an
   ]);
 
   const [skipStatus, skipPayload, skipErr] = await runUserQuestion(async () => [], ev);
-  assert.equal(skipStatus, "failed");
-  assert.equal(skipErr, "UserQuestionEmptyAnswer");
-  assert.match(skipPayload, /UserQuestionEmptyAnswer/);
+  assert.equal(skipStatus, "completed");
+  assert.equal(skipErr, "");
+  assert.match(skipPayload, /"skipped":true/);
   assert.deepEqual(normalizeQuestionAnswers([[], [""]], 2), []);
 });

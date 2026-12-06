@@ -255,14 +255,19 @@ export async function runUserQuestion(
   }
   const answers = normalizeQuestionAnswers(answerValue, event.questions.length);
   if (answers.length === 0) {
+    // Skipping is a normal outcome, not an error: report it explicitly so the
+    // agent can re-ask or proceed instead of treating the turn as failed.
     return [
-      "failed",
-      toolError(
-        "ask_user_question",
-        "User skipped the question without answering.",
-        "UserQuestionEmptyAnswer",
-      ),
-      "UserQuestionEmptyAnswer",
+      "completed",
+      toolOk("ask_user_question", {
+        skipped: true,
+        answers: event.questions.map((q) => ({
+          ...(q.header ? { header: q.header } : {}),
+          question: q.question,
+          answers: [],
+        })),
+      }),
+      "",
     ];
   }
   return [
