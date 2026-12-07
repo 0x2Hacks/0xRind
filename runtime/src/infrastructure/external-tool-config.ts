@@ -83,6 +83,7 @@ function parseServices(
   value: unknown,
   source: string,
   builtinToolNames: ReadonlySet<string>,
+  reservedToolNames: ReadonlySet<string>,
   warnings: string[],
 ): ParsedService[] {
   if (value === null) return [];
@@ -93,7 +94,7 @@ function parseServices(
   const seenInFile = new Set<string>();
   const parsed: ParsedService[] = [];
   for (const entry of value.services) {
-    const service = parseService(entry, source, builtinToolNames, seenInFile, warnings);
+    const service = parseService(entry, source, builtinToolNames, reservedToolNames, seenInFile, warnings);
     if (service) parsed.push(service);
   }
   return parsed;
@@ -103,6 +104,7 @@ function parseService(
   entry: unknown,
   source: string,
   builtinToolNames: ReadonlySet<string>,
+  reservedToolNames: ReadonlySet<string>,
   seenInFile: Set<string>,
   warnings: string[],
 ): ParsedService | null {
@@ -150,7 +152,7 @@ function parseService(
   const declarations: HostToolDeclaration[] = [];
   const seenToolNames = new Set<string>();
   for (const rawTool of rawTools) {
-    const tool = parseToolDeclaration(rawTool, name, builtinToolNames, seenToolNames, warnings);
+    const tool = parseToolDeclaration(rawTool, name, builtinToolNames, reservedToolNames, seenToolNames, warnings);
     if (tool) declarations.push(tool);
   }
   if (declarations.length === 0) return fail("no valid tool declarations");
@@ -224,6 +226,7 @@ function parseToolDeclaration(
   rawTool: unknown,
   serviceName: string,
   builtinToolNames: ReadonlySet<string>,
+  reservedToolNames: ReadonlySet<string>,
   seenToolNames: Set<string>,
   warnings: string[],
 ): HostToolDeclaration | null {
@@ -236,6 +239,9 @@ function parseToolDeclaration(
   }
   if (builtinToolNames.has(rawTool.name)) {
     return drop(`tool name "${rawTool.name}" collides with a builtin tool`);
+  }
+  if (reservedToolNames.has(rawTool.name)) {
+    return drop(`tool name "${rawTool.name}" collides with a reserved main-slot tool`);
   }
   if (!new RegExp(`^${serviceName}_[a-z][a-z0-9_]*$`).test(rawTool.name)) {
     return drop(`tool name "${rawTool.name}" must be prefixed "${serviceName}_"`);
@@ -268,7 +274,14 @@ function parseToolDeclaration(
 function matchesWorkspace(mount: { mode: string; cwdPrefixes: readonly string[] }, workspaceRoot: string): boolean {
   if (mount.cwdPrefixes.length === 0) return true;
   const normalizedRoot = normalizeForPrefix(workspaceRoot);
-  return mount.cwdPrefixes.some(prefix => normalizedRoot.startsWith(normalizeForPrefix(prefix)));
+  return mount.cwdPrefixes.some(prefix => {
+    const normPrefix = normalizeForPrefix(prefix);
+    // The filesystem root prefix ("/") matches every workspace.
+    if (normPrefix === path.parse(normPrefix).root) return true;
+    // Path-segment boundary: "/foo" must match "/foo" and "/foo/bar" but never
+    // the sibling directory "/foo2".
+    return normalizedRoot === normPrefix || normalizedRoot.startsWith(normPrefix + path.sep);
+  });
 }
 
 function normalizeForPrefix(p: string): string {
@@ -285,11 +298,16 @@ function normalizeForPrefix(p: string): string {
  *   config discovery and `mount.cwd_prefixes` filtering.
  * @param options.builtinToolNames names that config slots must never collide
  *   with (protects the builtin catalog and refreshSystemPrompt flags).
+ * @param options.reservedToolNames additional reserved names, typically the
+ *   main-slot tool declarations (e.g. the agent-management bridge's
+ *   `agent_management`); colliding tools are dropped with a warning so a
+ *   duplicate never reaches the registry (which throws on duplicates).
  */
 export function loadExternalToolConfigSlots(options: {
   userConfigPath: string | null;
   workspaceRoot: string | null;
   builtinToolNames: ReadonlySet<string>;
+  reservedToolNames?: ReadonlySet<string>;
 }): LoadedExternalToolConfig {
   const warnings: string[] = [];
   const userConfig = options.userConfigPath
@@ -305,7 +323,13 @@ export function loadExternalToolConfigSlots(options: {
       warnings.push(`[external-tools] skipped config ${options.userConfigPath}: ${(exc as Error).message}`);
     }
   }
-  const userServices = parseServices(userValue, options.userConfigPath ?? "", options.builtinToolNames, warnings);
+  const userServices = parseServices(
+    userValue,
+    options.userConfigPath ?? "",
+    options.builtinToolNames,
+    options.reservedToolNames ?? new Set<string>(),
+    warnings,
+  );
 
   // Project-level config: same-name services replace the user-level slot wholesale.
   const byName = new Map<string, ParsedService>();
@@ -332,7 +356,13 @@ export function loadExternalToolConfigSlots(options: {
       } catch (exc) {
         warnings.push(`[external-tools] skipped config ${projectPath}: ${(exc as Error).message}`);
       }
-      const projectServices = parseServices(projectValue, projectPath, options.builtinToolNames, warnings);
+      const projectServices = parseServices(
+        projectValue,
+        projectPath,
+        options.builtinToolNames,
+        options.reservedToolNames ?? new Set<string>(),
+        warnings,
+      );
       for (const service of projectServices) {
         byName.set(service.name, service);
       }

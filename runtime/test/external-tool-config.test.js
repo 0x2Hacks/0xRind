@@ -126,6 +126,8 @@ test("loadExternalToolConfigSlots: project-level config overrides same-name slot
 test("loadExternalToolConfigSlots: mount.cwd_prefixes filters slots; unmatched workspace means zero slots", t => {
   const workspace = mkWorkspace(t);
   const other = mkWorkspace(t);
+  const sibling = workspace + "-sibling"; // NOT under workspace: prefix boundary
+  fs.mkdirSync(sibling, { recursive: true });
   const configPath = writeConfig(t, workspace, "user-config.json", {
     version: 1,
     services: [
@@ -134,7 +136,9 @@ test("loadExternalToolConfigSlots: mount.cwd_prefixes filters slots; unmatched w
         name: "zulu",
         mount: { mode: "always", cwd_prefixes: ["/opt/other-project"] },
       }),
+      stdioService({ name: "sibl", mount: { mode: "always", cwd_prefixes: [workspace + "-"] } }),
       stdioService({ name: "star", mount: { mode: "*" } }),
+      stdioService({ name: "rooted", mount: { mode: "always", cwd_prefixes: ["/"] } }),
     ],
   });
   const mounted = loadExternalToolConfigSlots({
@@ -144,18 +148,33 @@ test("loadExternalToolConfigSlots: mount.cwd_prefixes filters slots; unmatched w
   });
   assert.deepEqual(
     mounted.slots.map(slot => slot.serviceName),
-    ["alpha", "star"],
-    "matching-prefix and wildcard slots mount; non-matching prefix dropped",
+    ["alpha", "star", "rooted"],
+    "matching-prefix, wildcard, and root-prefix slots mount",
   );
-  assert.ok(mounted.warnings.some(w => w.includes("zulu")));  const elsewhere = loadExternalToolConfigSlots({
+  assert.ok(mounted.warnings.some(w => w.includes("zulu")));
+  // D2 regression: a prefix of "<workspace>-" must not mount "<workspace>",
+  // and a prefix of "<workspace>" must not mount "<workspace>-sibling"
+  // (path-segment boundary, not a raw startsWith).
+  const forSibling = loadExternalToolConfigSlots({
+    userConfigPath: configPath,
+    workspaceRoot: sibling,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(
+    forSibling.slots.map(slot => slot.serviceName),
+    ["star", "rooted"],
+    "sibling directory must not match the workspace prefix",
+  );
+  assert.ok(forSibling.warnings.some(w => w.includes("sibl")));
+  const elsewhere = loadExternalToolConfigSlots({
     userConfigPath: configPath,
     workspaceRoot: other,
     builtinToolNames: BUILTIN_TOOL_NAMES,
   });
   assert.deepEqual(
     elsewhere.slots.map(slot => slot.serviceName),
-    ["star"],
-    "only the wildcard slot mounts for an unrelated workspace",
+    ["star", "rooted"],
+    "only wildcard and root-prefix slots mount for an unrelated workspace",
   );
 });
 
@@ -432,7 +451,8 @@ test("loadExternalToolConfigSlots: corrupt/writable config degrades to warnings 
   assert.match(refused.warnings[0], /other-writable/);
 });
 
-test("replaceExternalSpecs with main-slot names only never removes extra[] specs", t => {  const registry = new DefaultToolRegistry([
+test("replaceExternalSpecs with main-slot names only never removes extra[] specs", t => {
+  const registry = new DefaultToolRegistry([
     new ToolSpec({
       name: "bash",
       description: "builtin",
@@ -495,4 +515,243 @@ test("RuntimeWorker wires config slots into the session catalog at container bui
   assert.ok(specNames.includes("bash"), "builtin catalog intact alongside extra[]");
   // The main slot stays untouched: no bridge configured here.
   assert.equal(worker.execution.externalTool(sessionId), null);
+});
+
+test("loadExternalToolConfigSlots: reservedToolNames (main-slot bridge names) drop colliding slots", t => {
+  const workspace = mkWorkspace(t);
+  const configPath = writeConfig(t, workspace, "user-config.json", {
+    version: 1,
+    services: [
+      {
+        name: "agent",
+        transport: "stdio",
+        command: "/bin/true",
+        tools: [toolDecl("agent", "management")], // "agent_management": bridge collision
+      },
+      stdioService(),
+    ],
+  });
+  // Without the reserved set (legacy call shape) the slot still mounts.
+  const legacy = loadExternalToolConfigSlots({
+    userConfigPath: configPath,
+    workspaceRoot: workspace,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(legacy.slots.map(slot => slot.serviceName), ["agent", "alpha"]);
+  // With the main-slot names reserved, the colliding slot degrades to warnings
+  // instead of reaching the registry (which throws on duplicate names).
+  const guarded = loadExternalToolConfigSlots({
+    userConfigPath: configPath,
+    workspaceRoot: workspace,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+    reservedToolNames: new Set([...BUILTIN_TOOL_NAMES, "agent_management", "delegate", "report"]),
+  });
+  assert.deepEqual(
+    guarded.slots.map(slot => slot.serviceName),
+    ["alpha"],
+    "colliding slot skipped, healthy slot survives",
+  );
+  assert.ok(
+    guarded.warnings.some(w => w.includes('tool name "agent_management" collides with a reserved main-slot tool')),
+  );
+});
+
+test("RuntimeWorker: config slot colliding with the main-slot bridge tool degrades, bridge tool stays single", async t => {
+  const { RuntimeWorker } = await import("../dist/server/worker.js");
+  const workspace = mkWorkspace(t);
+  const configPath = writeConfig(t, workspace, "user-config.json", {
+    version: 1,
+    services: [
+      {
+        name: "agent",
+        transport: "stdio",
+        command: "/bin/true",
+        tools: [toolDecl("agent", "management")], // would duplicate agent_management
+      },
+    ],
+  });
+  const worker = new RuntimeWorker({
+    workspaceRoot: workspace,
+    sessionDir: path.join(workspace, "sessions"),
+    externalToolConfigPath: configPath,
+  });
+  t.after(() => worker.close().catch(() => {}));
+  const bridge = {
+    command: "/bin/true",
+    args: [],
+    env: {},
+    tools: [
+      { name: "agent_management", description: "bridge tool", parameters: { type: "object", properties: {} } },
+    ],
+  };
+  const info = await worker.createConversation({ workspace_root: workspace, external_tools: bridge });
+  const sessionId = String(info.session_id || "");
+  const container = await worker.execution.start(sessionId);
+  const specNames = container.tool_registry.schemas.map(schema => schema.function.name);
+  assert.equal(
+    specNames.filter(name => name === "agent_management").length,
+    1,
+    "bridge main-slot tool present exactly once",
+  );
+  assert.equal(worker.execution.extraToolSlots(sessionId).length, 0, "colliding config slot dropped");
+  assert.ok(worker.execution.externalTool(sessionId) !== null, "main slot untouched");
+});
+
+test("http transport ignores proxy env: loopback call reaches the server with HTTP_PROXY set", async t => {
+  const toolHits = [];
+  const toolServer = http.createServer((req, res) => {
+    toolHits.push(req.url);
+    let raw = "";
+    req.on("data", chunk => (raw += chunk));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: { from: "tool-server", direct: true } }));
+    });
+  });
+  await new Promise(resolve => toolServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => toolServer.close());
+  const proxyEvents = [];
+  const proxy = http.createServer((req, res) => {
+    proxyEvents.push("request " + req.url);
+    res.writeHead(502);
+    res.end();
+  });
+  proxy.on("connect", (req, socket) => {
+    proxyEvents.push("CONNECT " + req.url);
+    socket.destroy();
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => proxy.close());
+  const port = toolServer.address().port;
+
+  const { configureHttpDispatcher } = await import("../dist/infrastructure/http-dispatcher.js");
+  process.env.HTTP_PROXY = `http://127.0.0.1:${proxy.address().port}`;
+  delete process.env.no_proxy;
+  delete process.env.NO_PROXY;
+  configureHttpDispatcher({ force: true });
+  t.after(() => {
+    delete process.env.HTTP_PROXY;
+    configureHttpDispatcher({ force: true });
+  });
+
+  const tool = new ExternalTool({
+    transport: "http",
+    serviceName: "beta",
+    baseUrl: `http://127.0.0.1:${port}`,
+    authEnv: "AUDIT_D1_TOKEN",
+    timeoutMs: 5000,
+    maxResponseBytes: 16384,
+    command: "",
+    args: [],
+    env: {},
+    tools: [{ name: "beta_query", description: "d", parameters: { type: "object", properties: { q: { type: "string" } } } }],
+  });
+  process.env.AUDIT_D1_TOKEN = "must-stay-local";
+  try {
+    const reply = await tool.call("sess", "beta_query", { q: "direct" }, null, null);
+    assert.equal(reply.ok, true, "call succeeds through the direct connection");
+    assert.deepEqual(
+      proxyEvents,
+      [],
+      "proxy must see nothing: no CONNECT tunnel, no request, no token leak",
+    );
+    assert.equal(toolHits.length, 1, "tool server reached directly");
+  } finally {
+    delete process.env.AUDIT_D1_TOKEN;
+  }
+});
+
+test("http transport: oversized non-2xx never masquerades as ok:true; redirect refused; byte cap holds for CJK", async t => {
+  // (a) HTTP 500 with a 20KB plain-text body: must reject, not wrap ok:true.
+  const bigServer = http.createServer((req, res) => {
+    res.writeHead(500, { "content-type": "text/plain" });
+    res.end("e".repeat(20 * 1024));
+  });
+  await new Promise(resolve => bigServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => bigServer.close());
+  const mkTool = (serverPort, cap = 16384) =>
+    new ExternalTool({
+      transport: "http",
+      serviceName: "beta",
+      baseUrl: `http://127.0.0.1:${serverPort}`,
+      timeoutMs: 5000,
+      maxResponseBytes: cap,
+      command: "",
+      args: [],
+      env: {},
+      tools: [{ name: "beta_query", description: "d", parameters: { type: "object", properties: {} } }],
+    });
+  await assert.rejects(() => mkTool(bigServer.address().port).call("s", "beta_query", {}, null, null), /HTTP 500/);
+
+  // (b) HTTP 500 with an oversized ok:false JSON body: still an error, never ok:true.
+  const bigErrServer = http.createServer((req, res) => {
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: { code: "EBOOM", message: "x".repeat(20 * 1024) } }));
+  });
+  await new Promise(resolve => bigErrServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => bigErrServer.close());
+  await assert.rejects(() => mkTool(bigErrServer.address().port).call("s", "beta_query", {}, null, null), /HTTP 500/);
+
+  // (c) HTTP 500 with a small ok:false JSON body: the error contract passes through.
+  const errServer = http.createServer((req, res) => {
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: { code: "ENOENT", message: "missing" } }));
+  });
+  await new Promise(resolve => errServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => errServer.close());
+  const errReply = await mkTool(errServer.address().port).call("s", "beta_query", {}, null, null);
+  assert.equal(errReply.ok, false);
+  assert.equal(errReply.error.code, "ENOENT");
+
+  // (d) 2xx oversized CJK payload: preview truncation is byte-based, never
+  // exceeding the configured cap even when .slice() would explode it 3x.
+  const cjkServer = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, result: { text: "中".repeat(16 * 1024) } }));
+  });
+  await new Promise(resolve => cjkServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => cjkServer.close());
+  const cjkReply = await mkTool(cjkServer.address().port).call("s", "beta_query", {}, null, null);
+  assert.equal(cjkReply.ok, true);
+  assert.equal(cjkReply.result.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(cjkReply), "utf8") <= 16384, "serialized reply stays under the byte cap");
+  assert.ok(Buffer.byteLength(String(cjkReply.result.preview), "utf8") <= 8192);
+
+  // (e) Redirects are refused outright (parity with fetch redirect:"error").
+  const redirectServer = http.createServer((req, res) => {
+    res.writeHead(302, { location: "http://127.0.0.1:1/elsewhere" });
+    res.end();
+  });
+  await new Promise(resolve => redirectServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => redirectServer.close());
+  await assert.rejects(
+    () => mkTool(redirectServer.address().port).call("s", "beta_query", {}, null, null),
+    /redirects are not allowed/,
+  );
+});
+
+test("stdio transport: oversized ok:false contract stays an error, bounded under the cap", async t => {
+  const workspace = mkWorkspace(t);
+  const bridge = path.join(workspace, "bridge.js");
+  fs.writeFileSync(
+    bridge,
+    `let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{` +
+      `process.stdout.write(JSON.stringify({ok:false,error:{code:"EBIG",message:"报错".repeat(12*1024)}}));` +
+      `});`,
+  );
+  const tool = new ExternalTool({
+    transport: "stdio",
+    serviceName: "alpha",
+    command: process.execPath,
+    args: [bridge],
+    env: {},
+    timeoutMs: 5000,
+    maxResponseBytes: 16384,
+    tools: [{ name: "alpha_ping", description: "d", parameters: { type: "object", properties: {} } }],
+  });
+  const reply = await tool.call("sess", "alpha_ping", {}, null, null);
+  assert.equal(reply.ok, false, "oversized error must not be disguised as ok:true");
+  assert.equal(reply.error.code, "EBIG");
+  assert.ok(reply.error.message.includes("[message truncated"));
+  assert.ok(Buffer.byteLength(JSON.stringify(reply), "utf8") <= 16384, "bounded reply stays under the byte cap");
 });

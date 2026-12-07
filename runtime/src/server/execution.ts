@@ -184,12 +184,19 @@ export class ExecutionCoordinator {
   }
 
   /** Extra config slots for a workspace; degrades to warnings, never throws. */
-  private resolveExtraToolSlots(workspaceRoot: string): readonly ExternalTool[] {
+  private resolveExtraToolSlots(workspaceRoot: string, mainSlot?: ExternalTool | null): readonly ExternalTool[] {
     if (!this.externalToolConfigPath) return [];
+    // The registry throws on duplicate names, so the main slot's declarations
+    // (e.g. the agent-management bridge's "agent_management") join the builtin
+    // names as reserved: a config tool colliding with them is dropped with a
+    // warning instead of breaking session startup.
+    const reserved = new Set<string>(BUILTIN_TOOL_NAMES);
+    for (const declaration of mainSlot?.tools ?? []) reserved.add(declaration.name);
     const loaded = loadExternalToolConfigSlots({
       userConfigPath: this.externalToolConfigPath,
       workspaceRoot,
       builtinToolNames: BUILTIN_TOOL_NAMES,
+      reservedToolNames: reserved,
     });
     for (const warning of loaded.warnings) {
       process.stderr.write(warning + "\n");
@@ -1201,7 +1208,7 @@ export class ExecutionCoordinator {
     // Extra config slots resolve once per container build from the session
     // workspace: TUI, remote, and agent-management sessions all get them, and
     // a broken config degrades to stderr warnings without blocking the start.
-    const extra = this.resolveExtraToolSlots(root);
+    const extra = this.resolveExtraToolSlots(root, externalTool);
     if (extra.length > 0 || slots.extra.length > 0) {
       this.sessionOptions.set(clean, [{ main: externalTool, extra }, questionEnabled]);
     }

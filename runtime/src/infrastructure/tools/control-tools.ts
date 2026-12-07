@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import type { CancellationToken } from "../../domain/cancellation.js";
 import { CancelledError } from "../../domain/errors.js";
@@ -38,39 +40,16 @@ export function parseLoopbackBaseUrl(raw: string): URL | null {
   return loopback ? url : null;
 }
 
-/** Read an HTTP response body up to `cap` bytes; reports when the cap cut it. */
-async function readBodyCapped(
-  response: { body: ReadableStream<Uint8Array> | null },
-  cap: number,
-): Promise<{ text: string; exceeded: boolean }> {
-  if (!response.body) return { text: "", exceeded: false };
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let exceeded = false;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      total += value.byteLength;
-      if (cap > 0 && total > cap) {
-        exceeded = true;
-        try {
-          await reader.cancel();
-        } catch {}
-        break;
-      }
-    }
-  }
-  const merged = new Uint8Array(Math.min(total, cap > 0 ? cap : total));
-  let offset = 0;
-  for (const chunk of chunks) {
-    if (offset >= merged.length) break;
-    merged.set(chunk.subarray(0, Math.min(chunk.length, merged.length - offset)), offset);
-    offset += Math.min(chunk.length, merged.length - offset);
-  }
-  return { text: new TextDecoder().decode(merged), exceeded };
+/** UTF-8 byte-safe truncation: the result never exceeds maxBytes when encoded. */
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.length <= maxBytes) return text;
+  // Back up over continuation bytes so the cut lands on a codepoint boundary
+  // (a naive subarray cut would emit U+FFFD, which can overshoot the cap).
+  let end = maxBytes;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString("utf8");
 }
 
 export function updatePlan(plan: unknown, sessionBase: string | null): string {
@@ -423,19 +402,47 @@ export class ExternalTool {
     if (!this.maxResponseBytes || Buffer.byteLength(rawText, "utf8") <= this.maxResponseBytes) {
       return JSON.parse(rawText) as Record<string, unknown>;
     }
+    // Oversized reply: an ok:false error contract must stay an error (bounded),
+    // never be disguised as a truncated ok:true result.
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {}
+    if (parsed && parsed.ok === false) {
+      const errObj =
+        parsed.error && typeof parsed.error === "object"
+          ? (parsed.error as Record<string, unknown>)
+          : {};
+      const budget = Math.max(256, Math.floor(this.maxResponseBytes / 4));
+      const rawMessage = String(errObj.message ?? "External tool reported a failure.");
+      const bounded = truncateUtf8Bytes(rawMessage, budget);
+      return {
+        ok: false,
+        error: {
+          code: String(errObj.code ?? "ETOOL_ERROR"),
+          message:
+            bounded === rawMessage ? bounded : `${bounded}…[message truncated to stay under the cap]`,
+        },
+      };
+    }
+    return this.truncatedReply(rawText);
+  }
+
+  /** Bounded honest shape for an oversized raw reply (byte-safe UTF-8 preview). */
+  private truncatedReply(rawPrefix: string): Record<string, unknown> {
     const budget = Math.max(1024, Math.floor(this.maxResponseBytes / 2));
-    const preview = rawText.slice(0, budget);
+    const preview = truncateUtf8Bytes(rawPrefix, budget);
     return {
       ok: true,
       result: {
         truncated: true,
-        note: `Reply exceeded the ${this.maxResponseBytes}-byte cap for this tool slot; showing the first ${budget} bytes.`,
+        note: `Reply exceeded the ${this.maxResponseBytes}-byte cap for this tool slot; showing the first ${Buffer.byteLength(preview, "utf8")} bytes.`,
         preview,
       },
     };
   }
 
-  private async httpCall(
+  private httpCall(
     sessionId: string,
     method: string,
     parameters: Record<string, unknown>,
@@ -447,55 +454,121 @@ export class ExternalTool {
     if (!url) {
       throw new Error(`External tool base URL must be loopback (127.0.0.1/localhost/[::1]): ${this.baseUrl}`);
     }
-    const target = `${url.href.replace(/\/+$/, "")}/tool/${encodeURIComponent(method)}`;
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, this.timeoutMs);
-    const deregister = cancellationToken
-      ? cancellationToken.registerCallback(() => controller.abort())
-      : (): void => {};
-    try {
-      const headers: Record<string, string> = { "content-type": "application/json" };
-      if (this.authEnv && process.env[this.authEnv]) {
-        headers.authorization = `Bearer ${process.env[this.authEnv]}`;
-      }
-      const response = await fetch(target, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ params: parameters, runtime_session_id: sessionId }),
-        signal: controller.signal,
-        redirect: "error",
-      });
-      const capped = await readBodyCapped(response, this.maxResponseBytes);
-      if (capped.exceeded) {
-        return this.clampReply(`{"partial":${JSON.stringify(capped.text)}}`);
-      }
-      let reply: Record<string, unknown>;
-      try {
-        reply = JSON.parse(capped.text) as Record<string, unknown>;
-      } catch {
-        throw new Error(`External tool returned a non-JSON reply (HTTP ${response.status}).`);
-      }
-      if (response.status < 200 || response.status >= 300) {
-        if (reply && reply.ok === false) return this.clampReply(capped.text);
-        throw new Error(`External tool HTTP ${response.status}.`);
-      }
-      return this.clampReply(capped.text);
-    } catch (exc) {
-      if (cancellationToken?.isCancelled) {
-        throw new CancelledError(cancellationToken.reason || "User interrupted");
-      }
-      if (timedOut) {
-        throw new Error("External tool timed out.");
-      }
-      throw exc;
-    } finally {
-      clearTimeout(timer);
-      deregister();
+    // node:http(s) direct connection, deliberately NOT global fetch:
+    // configureHttpDispatcher installs an EnvHttpProxyAgent over globalThis.fetch
+    // that would tunnel these loopback calls through any configured proxy
+    // (leaking the bearer token and payload, and turning proxy CONNECT failures
+    // into hangs). A raw socket request completely ignores proxy env vars.
+    const target = new URL(`${url.href.replace(/\/+$/, "")}/tool/${encodeURIComponent(method)}`);
+    const transport = url.protocol === "https:" ? https : http;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.authEnv && process.env[this.authEnv]) {
+      headers.authorization = `Bearer ${process.env[this.authEnv]}`;
     }
+    const payload = JSON.stringify({ params: parameters, runtime_session_id: sessionId });
+    const status = (response: http.IncomingMessage): number => response.statusCode ?? 0;
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let deregister = (): void => {};
+
+      const finish = (next: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        deregister();
+        next();
+      };
+
+      const request = transport.request(target, { method: "POST", headers }, (response) => {
+        const code = status(response);
+        // Parity with fetch's redirect:"error": never follow redirects.
+        if (code >= 300 && code < 400) {
+          response.resume();
+          finish(() => reject(new Error(`External tool redirects are not allowed (HTTP ${code}).`)));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let exceeded = false;
+        const finishBody = (): void => {
+          if (settled) return;
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (code < 200 || code >= 300) {
+            // Status verdict comes FIRST: an oversized HTTP 500 must surface as
+            // an error, never be wrapped into an ok:true truncated result.
+            if (!exceeded) {
+              let reply: Record<string, unknown> | null = null;
+              try {
+                reply = JSON.parse(text) as Record<string, unknown>;
+              } catch {}
+              if (reply && reply.ok === false) {
+                finish(() => resolve(this.clampReply(text)));
+                return;
+              }
+            }
+            finish(() => reject(new Error(`External tool HTTP ${code}.`)));
+            return;
+          }
+          if (exceeded) {
+            finish(() => resolve(this.truncatedReply(text)));
+            return;
+          }
+          finish(() => {
+            try {
+              resolve(this.clampReply(text));
+            } catch (err) {
+              reject(err instanceof Error ? err : new Error(String(err)));
+            }
+          });
+        };
+        response.on("data", (chunk: Buffer) => {
+          if (exceeded || settled) return;
+          total += chunk.length;
+          if (this.maxResponseBytes > 0 && total > this.maxResponseBytes) {
+            exceeded = true;
+            const keep = this.maxResponseBytes - (total - chunk.length);
+            if (keep > 0) chunks.push(chunk.subarray(0, keep));
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("aborted", () => finishBody());
+        response.on("end", () => finishBody());
+        response.on("error", () => {
+          if (exceeded) finishBody();
+          else finish(() => reject(new Error("External tool connection failed mid-reply.")));
+        });
+        response.on("close", () => {
+          if (exceeded || !response.readableEnded) finishBody();
+        });
+      });
+
+      timer = setTimeout(() => {
+        finish(() => reject(new Error("External tool timed out.")));
+        request.destroy();
+      }, this.timeoutMs);
+
+      deregister = cancellationToken
+        ? cancellationToken.registerCallback(() => {
+            finish(() => reject(new CancelledError(cancellationToken.reason || "User interrupted")));
+            request.destroy();
+          })
+        : (): void => {};
+
+      request.on("error", err => {
+        if (settled) return;
+        if (cancellationToken?.isCancelled) {
+          finish(() => reject(new CancelledError(cancellationToken.reason || "User interrupted")));
+          return;
+        }
+        finish(() => reject(err));
+      });
+
+      request.end(payload, "utf8");
+    });
   }
 
   private async stdioCall(
