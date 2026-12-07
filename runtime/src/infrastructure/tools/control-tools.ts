@@ -17,6 +17,62 @@ import { ToolSpec, type ToolParametersSchema } from "./registry.js";
 import { buildShellToolSpecs, type ShellTools } from "./shell-tools.js";
 import { buildWebToolSpecs, type WebSessions } from "./web-tools.js";
 
+/** Main-slot call timeout, preserved verbatim from the pre-multi-slot behavior. */
+export const DEFAULT_CALL_TIMEOUT_MS = 125_000;
+
+/** Parse a base URL and only accept loopback targets (SSRF hardening). */
+export function parseLoopbackBaseUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback =
+    hostname === "localhost" ||
+    hostname === "::1" ||
+    (/^127\./.test(hostname) &&
+      hostname.split(".").every(part => /^\d+$/.test(part) && Number(part) <= 255));
+  return loopback ? url : null;
+}
+
+/** Read an HTTP response body up to `cap` bytes; reports when the cap cut it. */
+async function readBodyCapped(
+  response: { body: ReadableStream<Uint8Array> | null },
+  cap: number,
+): Promise<{ text: string; exceeded: boolean }> {
+  if (!response.body) return { text: "", exceeded: false };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let exceeded = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.byteLength;
+      if (cap > 0 && total > cap) {
+        exceeded = true;
+        try {
+          await reader.cancel();
+        } catch {}
+        break;
+      }
+    }
+  }
+  const merged = new Uint8Array(Math.min(total, cap > 0 ? cap : total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= merged.length) break;
+    merged.set(chunk.subarray(0, Math.min(chunk.length, merged.length - offset)), offset);
+    offset += Math.min(chunk.length, merged.length - offset);
+  }
+  return { text: new TextDecoder().decode(merged), exceeded };
+}
+
 export function updatePlan(plan: unknown, sessionBase: string | null): string {
   try {
     const normalized = normalizePlan(plan);
@@ -179,6 +235,27 @@ export interface HostToolDeclaration {
   readonly parameters: ToolParametersSchema;
 }
 
+/**
+ * Every builtin tool name the catalog can emit. Config-loaded external slots
+ * must never collide with these (also protects refreshSystemPrompt, which
+ * switches prompt sections based on the presence of specific tool names).
+ */
+export const BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "ask_user_question",
+  "bash",
+  "bash_output",
+  "edit_file",
+  "fetch_web_page",
+  "glob",
+  "grep",
+  "read_file",
+  "search_web",
+  "task_control",
+  "update_goal",
+  "update_plan",
+  "write_file",
+]);
+
 function parseDeclarations(raw: unknown): HostToolDeclaration[] {
   if (!Array.isArray(raw)) {
     throw new Error("External tools must be a list of declarations.");
@@ -224,6 +301,16 @@ export class ExternalTool {
   readonly instructions: string;
   readonly lifecycle: Record<string, unknown> | null;
   readonly skill_files: readonly string[];
+  /** "stdio" (default) spawns command per call; "http" posts to a loopback URL. */
+  readonly transport: "stdio" | "http";
+  /** Config slot identity ("" for the main slot); used for instruction scoping. */
+  readonly serviceName: string;
+  readonly baseUrl: string;
+  readonly authEnv: string | null;
+  /** Per-call timeout; main-slot instances keep the hardcoded 125s default. */
+  readonly timeoutMs: number;
+  /** Raw reply size cap; null/0 disables (main slot is uncapped, unchanged). */
+  readonly maxResponseBytes: number;
 
   constructor(options: {
     command: string;
@@ -233,6 +320,12 @@ export class ExternalTool {
     instructions?: string;
     lifecycle?: Record<string, unknown> | null;
     skillFiles?: readonly string[];
+    transport?: "stdio" | "http";
+    serviceName?: string;
+    baseUrl?: string;
+    authEnv?: string | null;
+    timeoutMs?: number | null;
+    maxResponseBytes?: number | null;
   }) {
     this.command = options.command;
     this.args = [...options.args];
@@ -241,6 +334,31 @@ export class ExternalTool {
     this.instructions = options.instructions ?? "";
     this.lifecycle = options.lifecycle ?? null;
     this.skill_files = [...(options.skillFiles ?? [])];
+    this.transport = options.transport ?? "stdio";
+    this.serviceName = options.serviceName ?? "";
+    this.baseUrl = options.baseUrl ?? "";
+    this.authEnv = options.authEnv ?? null;
+    this.timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_CALL_TIMEOUT_MS;
+    this.maxResponseBytes = options.maxResponseBytes ?? 0;
+  }
+
+  /** Copy of this slot with a different tool declaration list (config dedup). */
+  withTools(tools: readonly HostToolDeclaration[]): ExternalTool {
+    return new ExternalTool({
+      command: this.command,
+      args: this.args,
+      env: this.env,
+      tools,
+      instructions: this.instructions,
+      lifecycle: this.lifecycle,
+      skillFiles: this.skill_files,
+      transport: this.transport,
+      serviceName: this.serviceName,
+      baseUrl: this.baseUrl,
+      authEnv: this.authEnv,
+      timeoutMs: this.timeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+    });
   }
 
   static fromJson(raw: string | null | undefined): ExternalTool | null {
@@ -294,6 +412,99 @@ export class ExternalTool {
     if (cancellationToken?.isCancelled) {
       throw new CancelledError(cancellationToken.reason || "User interrupted");
     }
+    if (this.transport === "http") {
+      return await this.httpCall(sessionId, method, parameters, cancellationToken);
+    }
+    return await this.stdioCall(sessionId, method, parameters, env, cancellationToken);
+  }
+
+  /** Clamp an oversized raw reply down to a bounded, honest truncated shape. */
+  private clampReply(rawText: string): Record<string, unknown> {
+    if (!this.maxResponseBytes || Buffer.byteLength(rawText, "utf8") <= this.maxResponseBytes) {
+      return JSON.parse(rawText) as Record<string, unknown>;
+    }
+    const budget = Math.max(1024, Math.floor(this.maxResponseBytes / 2));
+    const preview = rawText.slice(0, budget);
+    return {
+      ok: true,
+      result: {
+        truncated: true,
+        note: `Reply exceeded the ${this.maxResponseBytes}-byte cap for this tool slot; showing the first ${budget} bytes.`,
+        preview,
+      },
+    };
+  }
+
+  private async httpCall(
+    sessionId: string,
+    method: string,
+    parameters: Record<string, unknown>,
+    cancellationToken?: CancellationToken | null,
+  ): Promise<Record<string, unknown>> {
+    // Defense in depth: the config loader already restricts slots to loopback,
+    // but a direct call() must never reach a non-loopback target (SSRF guard).
+    const url = parseLoopbackBaseUrl(this.baseUrl);
+    if (!url) {
+      throw new Error(`External tool base URL must be loopback (127.0.0.1/localhost/[::1]): ${this.baseUrl}`);
+    }
+    const target = `${url.href.replace(/\/+$/, "")}/tool/${encodeURIComponent(method)}`;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    const deregister = cancellationToken
+      ? cancellationToken.registerCallback(() => controller.abort())
+      : (): void => {};
+    try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (this.authEnv && process.env[this.authEnv]) {
+        headers.authorization = `Bearer ${process.env[this.authEnv]}`;
+      }
+      const response = await fetch(target, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ params: parameters, runtime_session_id: sessionId }),
+        signal: controller.signal,
+        redirect: "error",
+      });
+      const capped = await readBodyCapped(response, this.maxResponseBytes);
+      if (capped.exceeded) {
+        return this.clampReply(`{"partial":${JSON.stringify(capped.text)}}`);
+      }
+      let reply: Record<string, unknown>;
+      try {
+        reply = JSON.parse(capped.text) as Record<string, unknown>;
+      } catch {
+        throw new Error(`External tool returned a non-JSON reply (HTTP ${response.status}).`);
+      }
+      if (response.status < 200 || response.status >= 300) {
+        if (reply && reply.ok === false) return this.clampReply(capped.text);
+        throw new Error(`External tool HTTP ${response.status}.`);
+      }
+      return this.clampReply(capped.text);
+    } catch (exc) {
+      if (cancellationToken?.isCancelled) {
+        throw new CancelledError(cancellationToken.reason || "User interrupted");
+      }
+      if (timedOut) {
+        throw new Error("External tool timed out.");
+      }
+      throw exc;
+    } finally {
+      clearTimeout(timer);
+      deregister();
+    }
+  }
+
+  private async stdioCall(
+    sessionId: string,
+    method: string,
+    parameters: Record<string, unknown>,
+    env?: Record<string, string> | null,
+    cancellationToken?: CancellationToken | null,
+  ): Promise<Record<string, unknown>> {
     const mergedEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (typeof v === "string") mergedEnv[k] = v;
@@ -330,7 +541,7 @@ export class ExternalTool {
         settled = true;
         killProc();
         reject(new Error("External tool timed out."));
-      }, 125_000);
+      }, this.timeoutMs);
 
       let deregister = (): void => {};
       if (cancellationToken) {
@@ -364,12 +575,9 @@ export class ExternalTool {
           reject(new Error(stderrText || "External tool failed."));
           return;
         }
+        const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
         try {
-          const parsed = JSON.parse(Buffer.concat(stdoutChunks).toString("utf8")) as Record<
-            string,
-            unknown
-          >;
-          resolve(parsed);
+          resolve(this.clampReply(stdoutText));
         } catch (err) {
           reject(err);
         }

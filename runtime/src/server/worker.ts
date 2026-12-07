@@ -26,6 +26,7 @@ import {
 } from "../infrastructure/persistence/usage-ledger.js";
 import { installSystemSkills } from "../infrastructure/skills.js";
 import { ExternalTool } from "../infrastructure/tools/control-tools.js";
+import { EXTERNAL_TOOLS_CONFIG_FILENAME } from "../infrastructure/external-tool-config.js";
 import { ShellTools } from "../infrastructure/tools/shell-tools.js";
 import { WebSessions } from "../infrastructure/tools/web-tools.js";
 import { ExecutionCoordinator } from "./execution.js";
@@ -201,6 +202,8 @@ export class RuntimeWorker {
   readonly repository: SessionService;
   readonly execution: ExecutionCoordinator;
   private initialized = false;
+  private readonly userExternalToolConfigPath: string;
+
   private modelRefreshTask: Promise<void> | null = null;
   private readonly initializeLock = new AsyncMutex();
   private readonly toolOutputStore: ToolOutputStore;
@@ -213,8 +216,12 @@ export class RuntimeWorker {
     enableGoal?: boolean;
     enableUserQuestion?: boolean;
     externalTool?: ExternalTool | null;
+    externalToolConfigPath?: string | null;
   }) {
     this.workspaceRoot = validateWorkspaceRoot(options.workspaceRoot);
+    this.userExternalToolConfigPath = options.externalToolConfigPath
+      ? options.externalToolConfigPath
+      : path.join(resolveRindHome(), EXTERNAL_TOOLS_CONFIG_FILENAME);
     this.sessionId = options.sessionId ?? null;
     this.resumeLatest = options.resumeLatest ?? false;
     const toolOutputStore = new ToolOutputStore(options.sessionDir ?? null);
@@ -247,6 +254,7 @@ export class RuntimeWorker {
       sessionDir: options.sessionDir ?? null,
       providerService: this.providerService,
       externalTool: options.externalTool ?? null,
+      externalToolConfigPath: this.userExternalToolConfigPath,
     });
     this.toolOutputStore = toolOutputStore;
   }

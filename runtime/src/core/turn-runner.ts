@@ -1998,6 +1998,7 @@ export function buildAgentContainer(options: {
   webSessions?: WebSessions | null;
   taskNotifications?: TaskNotifications | null;
   externalTool?: ExternalTool | null;
+  externalTools?: readonly ExternalTool[] | null;
   contextWindow?: number | null;
 }): AgentContainer {
   configureHttpDispatcher();
@@ -2040,6 +2041,11 @@ export function buildAgentContainer(options: {
   const skillRepository = new SkillRepository(promptWorkspace, {
     skillFiles: options.externalTool ? options.externalTool.skill_files : [],
   });
+  // Config-loaded extra slots (multi-slot ExternalTool phase 1): their tool
+  // declarations join the catalog, their instructions ride as their own
+  // runtime system messages, and their skill files are forbidden by the
+  // loader, so the skill repository stays main-slot-only.
+  const extraToolSlots = options.externalTools ?? [];
   let sessionOutputRoot: string | null = null;
   if (options.sessionId) {
     sessionOutputRoot = path.resolve(
@@ -2064,9 +2070,11 @@ export function buildAgentContainer(options: {
     imageInput: () => (turnRunnerRef ? turnRunnerRef.imageInput : (options.imageInput ?? null)),
   });
 
-  const toolSpecs = options.externalTool
-    ? [...catalog, ...options.externalTool.specs(sessionStore.sessionId || "")]
-    : catalog;
+  const toolSpecs = [
+    ...catalog,
+    ...(options.externalTool ? options.externalTool.specs(sessionStore.sessionId || "") : []),
+    ...extraToolSlots.flatMap(slot => slot.specs(sessionStore.sessionId || "")),
+  ];
   if (!options.systemPrompt) {
     sessionStore.configurePromptTools({
       tools: toolSpecs.map(spec => spec.name),
@@ -2080,6 +2088,14 @@ export function buildAgentContainer(options: {
       role: "system",
       content: options.externalTool.instructions,
       _context_kind: "external_tools",
+    });
+  }
+  for (const slot of extraToolSlots) {
+    if (!slot.instructions) continue;
+    runtimeSystemMessages.push({
+      role: "system",
+      content: `<service name="${slot.serviceName}">\n${slot.instructions}\n</service>`,
+      _context_kind: "external_tools_slot",
     });
   }
 

@@ -25,6 +25,7 @@ export * from "./infrastructure/tools/file-tools.js";
 export * from "./infrastructure/tools/shell-tools.js";
 export * from "./infrastructure/tools/web-tools.js";
 export * from "./infrastructure/tools/control-tools.js";
+export * from "./infrastructure/external-tool-config.js";
 export * from "./application/context-manager.js";
 export * from "./application/tool-processor.js";
 export * from "./core/turn-runner.js";

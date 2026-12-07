@@ -25,8 +25,9 @@ import {
 } from "../domain/models.js";
 import type { ProviderServiceImpl } from "../infrastructure/llm/provider-service.js";
 import { validateSessionId, validateWorkspaceRoot } from "../infrastructure/paths.js";
+import { loadExternalToolConfigSlots } from "../infrastructure/external-tool-config.js";
 import { type AppSettings, loadSettings } from "../infrastructure/settings.js";
-import { ExternalTool } from "../infrastructure/tools/control-tools.js";
+import { BUILTIN_TOOL_NAMES, ExternalTool } from "../infrastructure/tools/control-tools.js";
 import type { ShellTools } from "../infrastructure/tools/shell-tools.js";
 import type { WebSessions } from "../infrastructure/tools/web-tools.js";
 import { buildGoalCheckpointPrompt } from "../prompts.js";
@@ -86,7 +87,11 @@ export class ExecutionCoordinator {
   private readonly closedSessions = new Set<string>();
   private readonly providerService: ProviderServiceImpl;
   private readonly defaultExternalTool: ExternalTool | null;
-  private readonly sessionOptions = new Map<string, [ExternalTool | null, boolean]>();
+  private readonly externalToolConfigPath: string | null;
+  private readonly sessionOptions = new Map<
+    string,
+    [{ main: ExternalTool | null; extra: readonly ExternalTool[] }, boolean]
+  >();
   private readonly lock = new AsyncMutex();
 
   constructor(options: {
@@ -99,6 +104,7 @@ export class ExecutionCoordinator {
     sessionDir: string | null;
     providerService: ProviderServiceImpl;
     externalTool?: ExternalTool | null;
+    externalToolConfigPath?: string | null;
   }) {
     this.sharedResources = options.sharedResources;
     this.shellTools = options.shellTools;
@@ -109,6 +115,7 @@ export class ExecutionCoordinator {
     this.sessionDir = options.sessionDir;
     this.providerService = options.providerService;
     this.defaultExternalTool = options.externalTool ?? null;
+    this.externalToolConfigPath = options.externalToolConfigPath ?? null;
     this.taskNotifications = new TaskNotifications(
       this.shellTools.supervisor.journal!,
       snapshot => this.taskChanged(snapshot),
@@ -125,50 +132,76 @@ export class ExecutionCoordinator {
     const clean = validateSessionId(sessionId);
     await this.lock.runExclusive(async () => {
       const previous = this.sessionOptions.get(clean);
+      const sessionActive = this.active.has(clean) || this.starting.has(clean);
+      // configureSession only ever touches the main slot; extra[] config slots
+      // are resolved at container build time from the session workspace.
+      const nextExtra = previous ? previous[0].extra : [];
+      if (!previous) {
+        if (sessionActive) {
+          throw new Error("Cannot change a running session's execution configuration.");
+        }
+        this.sessionOptions.set(clean, [{ main: externalTool, extra: nextExtra }, enableUserQuestion]);
+        return;
+      }
       if (
-        previous &&
-        previous[0] === externalTool &&
+        previous[0].main === externalTool &&
         previous[1] === enableUserQuestion
       ) {
         return;
       }
+      const previousMain = previous[0].main;
       if (
-        previous &&
-        previous[0] &&
+        previousMain &&
         externalTool &&
-        previous[0].command === externalTool.command &&
-        JSON.stringify(previous[0].args) === JSON.stringify(externalTool.args)
+        previousMain.command === externalTool.command &&
+        JSON.stringify(previousMain.args) === JSON.stringify(externalTool.args)
       ) {
         const merged = new ExternalTool({
           command: externalTool.command,
           args: externalTool.args,
           env: externalTool.env,
           tools: externalTool.tools,
-          instructions: externalTool.instructions || previous[0].instructions,
+          instructions: externalTool.instructions || previousMain.instructions,
           lifecycle: externalTool.lifecycle,
           skillFiles: externalTool.skill_files,
+          transport: previousMain.transport,
+          serviceName: previousMain.serviceName,
+          baseUrl: previousMain.baseUrl,
+          authEnv: previousMain.authEnv,
+          timeoutMs: previousMain.timeoutMs,
+          maxResponseBytes: previousMain.maxResponseBytes,
         });
-        const keepQuestion =
-          this.active.has(clean) || this.starting.has(clean)
-            ? previous[1]
-            : enableUserQuestion;
-        this.sessionOptions.set(clean, [merged, keepQuestion]);
-        this.syncExternalTool(clean, previous[0], merged);
+        const keepQuestion = sessionActive ? previous[1] : enableUserQuestion;
+        this.sessionOptions.set(clean, [{ main: merged, extra: nextExtra }, keepQuestion]);
+        this.syncExternalTool(clean, previousMain, merged);
         return;
       }
-      if (this.active.has(clean) || this.starting.has(clean)) {
+      if (sessionActive) {
         throw new Error("Cannot change a running session's execution configuration.");
       }
-      this.sessionOptions.set(clean, [externalTool, enableUserQuestion]);
+      this.sessionOptions.set(clean, [{ main: externalTool, extra: nextExtra }, enableUserQuestion]);
     });
+  }
+
+  /** Extra config slots for a workspace; degrades to warnings, never throws. */
+  private resolveExtraToolSlots(workspaceRoot: string): readonly ExternalTool[] {
+    if (!this.externalToolConfigPath) return [];
+    const loaded = loadExternalToolConfigSlots({
+      userConfigPath: this.externalToolConfigPath,
+      workspaceRoot,
+      builtinToolNames: BUILTIN_TOOL_NAMES,
+    });
+    for (const warning of loaded.warnings) {
+      process.stderr.write(warning + "\n");
+    }
+    return loaded.slots;
   }
 
   private syncExternalTool(
     sessionId: string,
     previous: ExternalTool | null,
     current: ExternalTool | null,
-  ): void {
-    const container = this.active.get(sessionId)?.container;
+  ): void {    const container = this.active.get(sessionId)?.container;
     if (!container || !current) {
       return;
     }
@@ -186,7 +219,13 @@ export class ExecutionCoordinator {
 
   externalTool(sessionId: string): ExternalTool | null {
     const opts = this.sessionOptions.get(sessionId);
-    return opts ? opts[0] : this.defaultExternalTool;
+    return opts ? opts[0].main : this.defaultExternalTool;
+  }
+
+  /** Config-loaded extra slots for a session (empty unless openSession set them). */
+  extraToolSlots(sessionId: string): readonly ExternalTool[] {
+    const opts = this.sessionOptions.get(sessionId);
+    return opts ? opts[0].extra : [];
   }
 
   ownsSession(sessionId: string): boolean {
@@ -1152,12 +1191,20 @@ export class ExecutionCoordinator {
   }
 
   private async buildExecution(clean: string): Promise<AgentContainer> {
-    const [externalTool, questionEnabled] = this.sessionOptions.get(clean) ?? [
-      this.defaultExternalTool,
+    const [slots, questionEnabled] = this.sessionOptions.get(clean) ?? [
+      { main: this.defaultExternalTool, extra: [] as readonly ExternalTool[] },
       this.enableUserQuestion,
     ];
+    const externalTool = slots.main;
     const metadata = await this.repository.metadata(clean);
     const root = validateWorkspaceRoot(String(metadata.workspace_root || metadata.cwd || ""));
+    // Extra config slots resolve once per container build from the session
+    // workspace: TUI, remote, and agent-management sessions all get them, and
+    // a broken config degrades to stderr warnings without blocking the start.
+    const extra = this.resolveExtraToolSlots(root);
+    if (extra.length > 0 || slots.extra.length > 0) {
+      this.sessionOptions.set(clean, [{ main: externalTool, extra }, questionEnabled]);
+    }
     const settings = loadSettings();
     const selection: ModelSelection = {
       provider_id: String(metadata.provider || settings.provider),
@@ -1193,6 +1240,7 @@ export class ExecutionCoordinator {
       webSessions: this.webSessions,
       taskNotifications: this.taskNotifications,
       externalTool,
+      externalTools: extra,
     });
     await container.runtime.initialize();
 
