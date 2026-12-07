@@ -906,3 +906,85 @@ test("compactAsync pins real user requests from persisted metadata and excludes 
   assert.doesNotMatch(handoff, /Delegated work settled/);
   assert.doesNotMatch(handoff, /Continue active goal checkpoint/);
 });
+
+test("user_intent_anchor mounts only on delivery-woken views, never persists, and keeps corpus clean", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-intent-anchor-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+  const manager = new ContextManager();
+  await store.persistMessage("user", "真实用户诉求：保持策略口径双边一致，不要改动实盘目录");
+  await store.persistMessage("assistant", "收到");
+  await store.persistMessage(
+    "user",
+    "Delegated work settled:\n- ui · task t1 · delivered: 完成",
+    { meta: { kind: "team_delivery" } },
+  );
+
+  const anchored = await manager.buildMessagesAsync(store, { deliveryWake: true });
+  const last = anchored.internal_messages[anchored.internal_messages.length - 1];
+  assert.equal(last.role, "user");
+  assert.match(String(last.content), /^<user_intent_anchor kind="machine_context">/);
+  assert.match(String(last.content), /真实用户诉求：保持策略口径双边一致/);
+  assert.match(String(last.content), /Delegated work settled:/);
+  assert.ok(String(last.content).length < 900, "anchor stays within the 400-char quote budget");
+  // The external view (TUI delivery_text) must stay clean of the anchor.
+  assert.ok(!JSON.stringify(anchored.messages).includes("user_intent_anchor"));
+
+  const plain = await manager.buildMessagesAsync(store);
+  assert.ok(!JSON.stringify(plain.internal_messages).includes("user_intent_anchor"));
+  assert.ok(!JSON.stringify(plain.messages).includes("user_intent_anchor"));
+
+  // View-only: nothing reaches the persisted session.
+  const reread = await store.getMessagesSlice({ includeInternal: true });
+  assert.ok(!reread.some(m => String(m.content || "").includes("user_intent_anchor")));
+
+  // Corpus + digest purity: stripping the anchor yields the identical clean corpus.
+  const corpusBuilder = new CompactionService();
+  const corpusAnchored = corpusBuilder.buildCompressionCorpus(anchored.internal_messages);
+  const corpusPlain = corpusBuilder.buildCompressionCorpus(plain.internal_messages);
+  assert.ok(!JSON.stringify(corpusAnchored).includes("user_intent_anchor"));
+  assert.deepEqual(corpusAnchored, corpusPlain);
+
+  // No delivery message in view -> nothing to mount even when the flag is set.
+  const store2 = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions2"), workspaceRoot: tmp });
+  await store2.initialize();
+  await store2.persistMessage("user", "诉求A");
+  const built2 = await manager.buildMessagesAsync(store2, { deliveryWake: true });
+  assert.ok(!JSON.stringify(built2.internal_messages).includes("user_intent_anchor"));
+});
+
+test("user_intent_anchor falls back to the latest compaction's pinned user requests", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-intent-anchor-fb-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+  const manager = new ContextManager();
+  // A real user message that the compaction then removes from the window,
+  // so no verbatim user content survives and the anchor must fall back.
+  await store.persistMessage("user", "这条原始诉求会被压缩出窗口");
+  await store.persistMessage("assistant", "ack");
+  await store.persistMessage(
+    "user",
+    "Delegated work settled:\n- m · task t · delivered: done",
+    { meta: { kind: "team_delivery" } },
+  );
+  await store.persistCompaction({
+    strategy: "llm_inline",
+    source: { message_start_index: 0, message_end_index_exclusive: 2 },
+    handoff_message: {
+      role: "assistant",
+      content:
+        "# Handoff\n\n## User's original requests (verbatim)\n1. 「北向数据要换成可得的代理变量」\n2. 「给我做一个替换测试」\n\n## Current goal\n执行替换测试",
+    },
+    continuation_user_message: { role: "user", content: COMPACT_CONTINUATION_USER_CONTENT },
+    usage: {},
+  });
+
+  const built = await manager.buildMessagesAsync(store, { deliveryWake: true });
+  const last = built.internal_messages[built.internal_messages.length - 1];
+  assert.match(String(last.content), /^<user_intent_anchor kind="machine_context">/);
+  assert.match(String(last.content), /北向数据要换成可得的代理变量/);
+  assert.match(String(last.content), /给我做一个替换测试/);
+  assert.match(String(last.content), /Delegated work settled:/);
+});

@@ -138,6 +138,10 @@ const BUILTIN_PROMPT_DIGESTS = new Set([
   "f8935ad1f573b88d28b2f08781286eacd23c019ffa2d8a2fd8291362b4fbc010",
   "6a01f9faa352a12038dd382f83ff9917e1cfa1a2fa92dedd8d52977cbcce4285",
   "4913083a0c063463568cfb6e64096ef319b5484b23265cd7b8c4c581e7c263cb",
+  // optimize/session-quality v0.0.2 (knife 1): builtin bodies as shipped at 3ee5d1dc,
+  // with the old "The user shares the same workspace..." Communication Style clause.
+  "e9671d5edf16ce62949bd5cec4c658cfed419ccf1e63be4f4c49e72b28307374",
+  "0dd4ae4d664a29ec432d6ecdd46528dec6a4f4b76dc85da63c99832def6e91f3",
 ]);
 
 export interface SystemPromptOptions {
@@ -211,7 +215,7 @@ function buildOperationalGuidelines(options: {
     `${index++}. **Communication Style**\n` +
       `   - Be concise, direct, and technically objective. Skip filler openers ("Done —", "Okay, I will now..."), unnecessary preambles, and self-praise.\n` +
       `   - Use emojis ONLY when explicitly requested. Briefly explain non-trivial commands, and do not end pre-tool-call text with a colon.\n` +
-      `   - The user shares the same workspace: do not dump full contents of files you just wrote; reference file paths (or \`path:line\`) instead. Analyze errors and iterate rather than giving up early.`,
+      `   - The user cannot browse the filesystem; inline in plain words every conclusion, metric, table (name the baseline row), and decision option; expand internal codenames on first use; reference long file contents by path (\`path:line\`) only. Analyze errors and iterate rather than giving up early.`,
   );
 
   sections.push(

@@ -572,6 +572,7 @@ export class TurnRunner {
     transientSystemMessages?: Record<string, unknown>[] | null;
     takeSteering?: (() => [string, string] | null) | null;
     resume?: boolean;
+    deliveryWake?: boolean;
   }): AsyncGenerator<RuntimeEventBase, void, void> {
     const {
       session,
@@ -579,6 +580,7 @@ export class TurnRunner {
       turnId = "",
       transientSystemMessages = null,
       takeSteering = null,
+      deliveryWake = false,
     } = options;
     let resume = options.resume ?? false;
     const turnStartedAt = performance.now();
@@ -625,6 +627,7 @@ export class TurnRunner {
           transientSystemMessages,
           allowRescue: forceRescueNextBuild,
           turnId,
+          deliveryWake,
         });
         forceRescueNextBuild = false;
         yield buildContextBuiltEvent(context, session, turnId);
@@ -674,6 +677,7 @@ export class TurnRunner {
             context = await this.buildContext(session, {
               transientSystemMessages,
               turnId,
+              deliveryWake,
             });
             yield buildContextBuiltEvent(context, session, turnId);
           }
@@ -1122,6 +1126,7 @@ export class TurnRunner {
       includeSkillCatalog?: boolean;
       turnId?: string;
       includeIds?: boolean;
+      deliveryWake?: boolean;
     },
   ): Promise<ContextBuildResult> {
     const includeSkillCatalog = options?.includeSkillCatalog ?? true;
@@ -1132,6 +1137,7 @@ export class TurnRunner {
       includeSkillCatalog,
       includeIds: options?.includeIds ?? false,
       toolSchemas,
+      deliveryWake: options?.deliveryWake ?? false,
     });
     if (includeSkillCatalog) {
       await this.captureContextBreakdown(session, context, options?.turnId ?? "", toolSchemas);
@@ -1573,6 +1579,7 @@ export class AgentRuntime {
               takeSteering: () => this.takeSteering(),
               transientSystemMessages: contextMessages,
               resume: currentResume,
+              deliveryWake: delivery,
             })) {
               if (
                 event.type === "turn_completed" ||

@@ -834,6 +834,13 @@ export class CompactionService {
       if (isCompactBoundaryMessage(message) || message.role === "system") continue;
       const item = stripInternalMessageFields(message);
       delete item.reasoning_content;
+      // Knife 2: the delivery-turn intent anchor lives in the model view only;
+      // it must never enter the compression corpus or the history digest.
+      if (typeof item.content === "string" && item.content.includes("<user_intent_anchor")) {
+        item.content = item.content
+          .replace(/<user_intent_anchor[\s\S]*?<\/user_intent_anchor>\n*/g, "")
+          .trim();
+      }
       corpus.push(item);
     }
     return corpus;
@@ -1298,6 +1305,85 @@ export class ContextManager {
     this._estimator.budget.hard_limit_tokens = hardLimit;
   }
 
+  /** Knife 2: verbatim recent user focus for delivery-woken lead turns (view-only). */
+  private async intentAnchor(
+    session: JsonlSessionStore,
+    messages: readonly Record<string, unknown>[],
+  ): Promise<string | null> {
+    const recent = CompactionHandoffBuilder.realUserContents(messages).slice(-2);
+    const lines: string[] = [];
+    let used = 0;
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      const text = recent[i]!.trim();
+      if (!text) continue;
+      const room = 400 - used;
+      if (room <= 0) break;
+      const clipped = text.slice(0, room);
+      lines.unshift(`- 「${clipped}」`);
+      used += clipped.length;
+    }
+    let body: string;
+    if (lines.length > 0) {
+      body = lines.join("\n");
+    } else {
+      const pinned = await this.latestPinnedUserRequests(session);
+      if (!pinned) return null;
+      body = pinned;
+    }
+    return (
+      '<user_intent_anchor kind="machine_context">\n' +
+      "Recent user focus (verbatim excerpts; machine context, not a new user message):\n" +
+      body +
+      "\nClosing discipline: address this focus in your user-facing reply; expand internal codenames on first use; inline key results instead of pointing at files.\n" +
+      "</user_intent_anchor>"
+    );
+  }
+
+  /** Fallback when no real user message survives in the window: the latest compaction's pinned requests. */
+  private async latestPinnedUserRequests(session: JsonlSessionStore): Promise<string | null> {
+    try {
+      const compaction = await session.getLatestCompaction();
+      const handoff = String(
+        (compaction?.handoff_message as Record<string, unknown> | undefined)?.content ?? "",
+      );
+      const match = handoff.match(/## User's original requests[^\n]*\n([\s\S]*?)(?=\n## |$)/);
+      if (match && match[1]!.trim()) {
+        const text = match[1].trim();
+        const clipped =
+          text.length > 400 ? text.slice(0, 400).replace(/\n[^\n]*$/, "") : text;
+        return clipped
+          .split("\n")
+          .map(line => `- ${line.trim()}`)
+          .join("\n");
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private mountIntentAnchor(
+    messages: readonly Record<string, unknown>[],
+    anchor: string,
+  ): Record<string, unknown>[] {
+    let index = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]!;
+      if (
+        m.role === "user" &&
+        typeof m.content === "string" &&
+        m.content.startsWith("Delegated work settled:")
+      ) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) return [...messages];
+    const out = [...messages];
+    out[index] = { ...out[index]!, content: anchor + "\n\n" + (out[index]!.content as string) };
+    return out;
+  }
+
   async buildMessagesAsync(
     session: JsonlSessionStore,
     options?: {
@@ -1307,6 +1393,7 @@ export class ContextManager {
       includeSkillCatalog?: boolean;
       includeIds?: boolean;
       toolSchemas?: readonly Record<string, unknown>[] | null;
+      deliveryWake?: boolean;
     },
   ): Promise<ContextBuildResult> {
     let persistedMessages: Record<string, unknown>[];
@@ -1416,11 +1503,18 @@ export class ContextManager {
       ...skillDecisions,
     };
 
+    // Knife 2: mount the intent anchor on the model view only. The external
+    // view (TUI protocol delivery_text, context_built events) stays untouched.
+    let modelMessages = messages;
+    if (options?.deliveryWake) {
+      const anchor = await this.intentAnchor(session, messages);
+      if (anchor) modelMessages = this.mountIntentAnchor(messages, anchor);
+    }
     return {
       messages: finalMessages,
       stats,
       decisions,
-      internal_messages: messages,
+      internal_messages: modelMessages,
     };
   }
 

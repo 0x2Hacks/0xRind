@@ -158,6 +158,35 @@ test("system prompts adapt conditionally to enabled tools and refresh cleanly", 
   assert.match(refreshed, /\/fixture/);
 });
 
+test("knife 1: pre-v0.0.2 builtin prompts (old communication clause) auto-refresh via registered digests", () => {
+  const env = "<environment_context>\nCurrent Working Directory (Project Root): /fixture\n</environment_context>";
+  const current = buildSystemPrompt({ environment: env });
+  assert.match(current, /The user cannot browse the filesystem/);
+  assert.ok(!current.includes("The user shares the same workspace"));
+
+  const newClause =
+    "   - The user cannot browse the filesystem; inline in plain words every conclusion, metric, table (name the baseline row), and decision option; expand internal codenames on first use; reference long file contents by path (`path:line`) only. Analyze errors and iterate rather than giving up early.";
+  const oldClause =
+    "   - The user shares the same workspace: do not dump full contents of files you just wrote; reference file paths (or `path:line`) instead. Analyze errors and iterate rather than giving up early.";
+  // Reconstruct the two builtin bodies as shipped at 3ee5d1dc (before knife 1).
+  const oldDefault = buildSystemPrompt({ environment: env }).replace(newClause, oldClause);
+  const oldNoQuestion = buildSystemPrompt({ environment: env, enableUserQuestion: false }).replace(newClause, oldClause);
+  assert.notEqual(oldDefault, current, "fixture must really be the pre-knife body");
+
+  for (const [oldSys, question] of [[oldDefault, true], [oldNoQuestion, false]]) {
+    const refreshed = refreshSystemPrompt(oldSys, { enableUserQuestion: question });
+    assert.match(refreshed, /The user cannot browse the filesystem/);
+    assert.ok(!refreshed.includes("The user shares the same workspace"));
+    assert.match(refreshed, /Analyze errors and iterate rather than giving up early/);
+    assert.match(refreshed, /\/fixture/);
+  }
+
+  // A genuinely custom prompt (unknown digest) must never be rewritten.
+  const custom =
+    "You are Rind, an advanced AI software engineer and coding agent.\n<operational_guidelines>\ncustom house rules\n</operational_guidelines>\ntail";
+  assert.equal(refreshSystemPrompt(custom), custom);
+});
+
 test("multi-question ask_user_question event validation, label badge parsing, and structured answer output", async () => {
   assert.deepEqual(parseOptionLabel("SQLite (Recommended)"), { text: "SQLite", recommended: true });
   assert.deepEqual(parseOptionLabel("暗色主题（推荐）"), { text: "暗色主题", recommended: true });
