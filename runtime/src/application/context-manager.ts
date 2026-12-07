@@ -834,13 +834,6 @@ export class CompactionService {
       if (isCompactBoundaryMessage(message) || message.role === "system") continue;
       const item = stripInternalMessageFields(message);
       delete item.reasoning_content;
-      // Knife 2: the delivery-turn intent anchor lives in the model view only;
-      // it must never enter the compression corpus or the history digest.
-      if (typeof item.content === "string" && item.content.includes("<user_intent_anchor")) {
-        item.content = item.content
-          .replace(/<user_intent_anchor[\s\S]*?<\/user_intent_anchor>\n*/g, "")
-          .trim();
-      }
       corpus.push(item);
     }
     return corpus;
@@ -1346,14 +1339,22 @@ export class ContextManager {
       const handoff = String(
         (compaction?.handoff_message as Record<string, unknown> | undefined)?.content ?? "",
       );
-      const match = handoff.match(/## User's original requests[^\n]*\n([\s\S]*?)(?=\n## |$)/);
+      const match = handoff.match(
+        /(?:^|\n)#{0,2}\s*(?:User's original requests|用户原始请求)[^\n]*\n([\s\S]*?)(?=\n#{1,2}\s|\nLatest assistant message:|\nTool calls:|$)/i,
+      );
       if (match && match[1]!.trim()) {
-        const text = match[1].trim();
+        const cleaned = match[1]
+          .replace(/<\/?user_request>/g, "")
+          .split("\n")
+          .map(line => line.trim())
+          .filter(Boolean)
+          .join("\n");
+        if (!cleaned) return null;
         const clipped =
-          text.length > 400 ? text.slice(0, 400).replace(/\n[^\n]*$/, "") : text;
+          cleaned.length > 400 ? cleaned.slice(0, 400).replace(/\n[^\n]*$/, "") : cleaned;
         return clipped
           .split("\n")
-          .map(line => `- ${line.trim()}`)
+          .map(line => (line.startsWith("-") ? line : `- ${line}`))
           .join("\n");
       }
       return null;
@@ -1380,7 +1381,7 @@ export class ContextManager {
     }
     if (index < 0) return [...messages];
     const out = [...messages];
-    out[index] = { ...out[index]!, content: anchor + "\n\n" + (out[index]!.content as string) };
+    out[index] = { ...out[index]!, content: (out[index]!.content as string) + "\n\n" + anchor };
     return out;
   }
 
@@ -1503,18 +1504,19 @@ export class ContextManager {
       ...skillDecisions,
     };
 
-    // Knife 2: mount the intent anchor on the model view only. The external
-    // view (TUI protocol delivery_text, context_built events) stays untouched.
-    let modelMessages = messages;
+    // Knife 2: mount the intent anchor on the outbound model request view
+    // (`finalMessages` -> `context.messages` -> LLM) only. `internal_messages`
+    // (used by context snapshots and compaction) and persisted JSONL (TUI) stay clean.
+    let modelMessages = finalMessages;
     if (options?.deliveryWake) {
       const anchor = await this.intentAnchor(session, messages);
-      if (anchor) modelMessages = this.mountIntentAnchor(messages, anchor);
+      if (anchor) modelMessages = this.mountIntentAnchor(finalMessages, anchor);
     }
     return {
-      messages: finalMessages,
+      messages: modelMessages,
       stats,
       decisions,
-      internal_messages: modelMessages,
+      internal_messages: messages,
     };
   }
 
