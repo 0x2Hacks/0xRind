@@ -928,7 +928,9 @@ test("user_intent_anchor mounts on outbound model messages only, keeps internal_
   assert.match(String(lastModel.content), /^Delegated work settled:/);
   assert.match(String(lastModel.content), /<user_intent_anchor kind="machine_context">[\s\S]*<\/user_intent_anchor>$/);
   assert.match(String(lastModel.content), /真实用户诉求：保持策略口径双边一致/);
-  assert.ok(String(lastModel.content).length < 900, "anchor stays within the 400-char quote budget");
+  assert.match(String(lastModel.content), /Closing discipline: reconcile each point above/);
+  assert.match(String(lastModel.content), /a member reporting done does not mean the goal is done/);
+  assert.ok(String(lastModel.content).length < 1100, "anchor stays within the quote + closing-discipline budget");
   // Internal view (snapshots / compaction) must stay 100% free of the anchor.
   assert.ok(!JSON.stringify(anchored.internal_messages).includes("user_intent_anchor"));
 
@@ -953,6 +955,40 @@ test("user_intent_anchor mounts on outbound model messages only, keeps internal_
   await store2.persistMessage("user", "诉求A");
   const built2 = await manager.buildMessagesAsync(store2, { deliveryWake: true });
   assert.ok(!JSON.stringify(built2.messages).includes("user_intent_anchor"));
+});
+
+test("user_intent_anchor closing discipline keeps EN/ZH anchor bodies + budget + team_delivery metadata purity", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-intent-close-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const manager = new ContextManager();
+  const build = async (sessionDir, quote) => {
+    const store = new JsonlSessionStore({ sessionDir: path.join(tmp, sessionDir), workspaceRoot: tmp });
+    await store.initialize();
+    await store.persistMessage("user", quote);
+    await store.persistMessage("user", "Delegated work settled:\n- ui · task t1 · delivered: 完成", { meta: { kind: "team_delivery" } });
+    const built = await manager.buildMessagesAsync(store, { deliveryWake: true });
+    const last = built.messages[built.messages.length - 1];
+    return { built, last };
+  };
+
+  const zh = await build("zh", "用户诉求：不要跟我聊账本了，先完成 wh003 增强做 T 策略的目标");
+  const zhBody = String(zh.last.content);
+  assert.match(zhBody, /<user_intent_anchor kind="machine_context">[\s\S]*用户诉求：不要跟我聊账本了[\s\S]*<\/user_intent_anchor>$/);
+  assert.match(zhBody, /Closing discipline: reconcile each point above against the delivered work/);
+  assert.match(zhBody, /met \/ partial \/ blocked/);
+  assert.match(zhBody, /a member reporting done does not mean the goal is done/);
+  assert.match(zhBody, /keep working until the loop is closed/);
+  assert.ok(zhBody.length < 1100, "ZH anchor + discipline stays within budget");
+
+  const en = await build("en", "Keep the strategy wording consistent across both sides");
+  const enBody = String(en.last.content);
+  assert.match(enBody, /Keep the strategy wording consistent across both sides/);
+  assert.match(enBody, /Closing discipline: reconcile each point above/);
+
+  // The discipline block lives only inside the anchor tag; the delivery body prefix is untouched.
+  const anchorStart = zhBody.indexOf("<user_intent_anchor");
+  assert.ok(zhBody.slice(0, anchorStart).startsWith("Delegated work settled:"), "delivery body stays first");
+  assert.ok(!zhBody.slice(0, anchorStart).includes("Closing discipline"), "no discipline text outside the anchor");
 });
 
 test("user_intent_anchor falls back to pinned user requests across llm_inline (EN/ZH) and deterministic_fallback handoffs", async t => {

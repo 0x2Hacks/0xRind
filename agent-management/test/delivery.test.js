@@ -186,7 +186,7 @@ test("delegated sub-agents cannot call report and return their reply or failure 
   await assert.rejects(f.call("report", { blocked: { action: "Choose light or dark" } }, f.runner(f.starts[0])), { code: "NO_TASK" });
   f.starts[0].finish({ content: "Need to know whether to use light or dark palette." });
   await eventually(() => f.delivered.length === 1);
-  assert.match(f.delivered[0].text, new RegExp("task " + task.taskId + " · delivered: Need to know whether to use light or dark palette\\."));
+  assert.match(f.delivered[0].text, new RegExp("task " + task.taskId + " · brief: Pick colours · delivered: Need to know whether to use light or dark palette\\."));
 });
 
 test("work the Manager assigns reports to the user's Tasks and Inbox, never back into the Manager's conversation", async t => {
@@ -278,16 +278,52 @@ test("a delivery stays within its budget: long reports are previewed and read in
   assert.ok(bytes <= 48 * 1024 + delegated.length * 200, `delivery is ${bytes} bytes`);
   assert.ok(Buffer.byteLength(report(0)) > 8 * 1024, "each report alone exceeds its preview");
   const first = delegated[0].taskId;
-  assert.match(text, new RegExp(`task ${first} · delivered: Report 0\\n`));
+  assert.match(text, new RegExp(`task ${first} · brief: Survey · delivered: Report 0\\n`));
   assert.match(text, new RegExp(`\\[truncated · full report \\(\\d+\\.\\d KB\\): delegate\\(\\{wait: true, task: "${first}"\\}\\)\\]`));
   assert.match(text, /evidence line\n  \[truncated/, "a preview ends at a line break");
-  const pointerOnly = [...text.matchAll(/^- (.+?) · task (\S+) · delivered · full report \(\d+\.\d KB\): delegate\(\{wait: true, task: "\2"\}\)$/gm)];
+  const pointerOnly = [...text.matchAll(/^- (.+?) · task (\S+) · (?:brief: .*? · )?delivered · full report \(\d+\.\d KB\): delegate\(\{wait: true, task: "\2"\}\)$/gm)];
   assert.equal(pointerOnly.length, 2, "past the budget, each report takes one line");
 
   await f.call("hostTurnStart", { sessionId: session.id, runtimeSessionId: "leader-chat" });
   const [, name, taskId] = pointerOnly[0];
   const full = await f.call("delegate", { wait: true, task: taskId }, actor);
   const index = delegated.findIndex(d => d.taskId === taskId);
-  assert.equal(full.output, `Delegated work settled:\n- ${name} · task ${taskId} · delivered: ${report(index).trim()}`);
+  assert.equal(full.output, `Delegated work settled:\n- ${name} · task ${taskId} · brief: Survey · delivered: ${report(index).trim()}`);
   assert.deepEqual(Object.keys(full.settled[0]).sort(), ["assignee", "status", "taskId"], "the report travels once, in output");
+});
+
+test("each receipt echoes the original brief next to the member's report", async t => {
+  const f = await fixture(t);
+  const ui = await f.member("ui"), api = await f.member("api");
+  const { session, actor } = await leaderConversation(f);
+  const multiline = "目标：验证 wh003 增强。\n验收标准：\n1. 年化 20%；\n2. 回撤 ≤10%；\n附带：其他池不劣化。";
+  const first = await f.call("delegate", { to: ui.id, brief: multiline }, actor);
+  const second = await f.call("delegate", { to: api.id, brief: "Build the endpoint" }, actor);
+  await finishDelegation(f, first.taskId, "UI built");
+  await finishDelegation(f, second.taskId, "Endpoint built");
+  await eventually(() => f.delivered.length === 1);
+  const text = f.delivered[0].text;
+  const collapsed = "目标：验证 wh003 增强。 验收标准： 1\\. 年化 20%； 2\\. 回撤 ≤10%； 附带：其他池不劣化。";
+  assert.match(text, new RegExp(`ui · task ${first.taskId} · brief: ${collapsed} · delivered: UI built`));
+  assert.match(text, new RegExp(`api · task ${second.taskId} · brief: Build the endpoint · delivered: Endpoint built`));
+  // The full member reply still travels after the brief echo.
+  assert.match(text, /delivered: UI built/);
+});
+
+test("a very long brief collapses to a single-line echo capped at 200 characters", async t => {
+  const f = await fixture(t);
+  const ui = await f.member("ui"), api = await f.member("api");
+  const { session, actor } = await leaderConversation(f);
+  const longBrief = "验收 " + "很长的验收标准片段 ".repeat(60);
+  const first = await f.call("delegate", { to: ui.id, brief: longBrief }, actor);
+  const second = await f.call("delegate", { to: api.id, brief: "Short one" }, actor);
+  await finishDelegation(f, first.taskId, "done A");
+  await finishDelegation(f, second.taskId, "done B");
+  await eventually(() => f.delivered.length === 1);
+  const text = f.delivered[0].text;
+  const echo = text.match(new RegExp(`ui · task ${first.taskId} · brief: (.{200}) · delivered`));
+  assert.ok(echo, "long brief is truncated to exactly 200 chars");
+  assert.ok(!echo[1].includes("\n"), "echo is single-line (line breaks collapse to spaces)");
+  assert.ok(!text.includes("很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段 很长的验收标准片段"), "echo does not carry the whole brief");
+  assert.match(text, new RegExp(`api · task ${second.taskId} · brief: Short one · delivered: done B`));
 });

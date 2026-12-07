@@ -51,6 +51,7 @@ import {
   parseToolArgs,
   validateCompactHandoffBoundary,
   validateModelMessageBoundary,
+  TERMINAL_STATES,
   type ChatClient,
   type ImageAttachment,
   type ModelStreamEvent,
@@ -69,6 +70,7 @@ import { ToolResultNormalizer } from "../infrastructure/persistence/result-norma
 import {
   JsonlSessionStore,
   buildPlanSnapshot,
+  loadPlanIfExists,
 } from "../infrastructure/persistence/session-store.js";
 import {
   appendUsageRecord,
@@ -452,6 +454,36 @@ export async function* pumpModelStreamEvents(options: {
 
 const MAX_STEP_RECOVERY_ATTEMPTS = 3;
 
+// Plan-Guard: decide whether a turn about to end still has unfinished plan
+// steps worth one more sampling round. Pure so tests can cover every rail.
+export function evaluatePlanGuard(options: {
+  plan: readonly { step: string; status: string }[] | null;
+  goalActive: boolean;
+  unfinishedOnExitTasks: boolean;
+  turnToolNames: readonly string[] | ReadonlySet<string>;
+  guardFiredCount: number;
+  guardCap?: number;
+}): string[] | null {
+  const cap = Math.max(1, options.guardCap ?? 2);
+  if (options.guardFiredCount >= cap) return null;
+  const toolNames = options.turnToolNames;
+  const called = (name: string): boolean =>
+    typeof (toolNames as ReadonlySet<string>).has === "function"
+      ? (toolNames as ReadonlySet<string>).has(name)
+      : (toolNames as readonly string[]).includes(name);
+  if (called("delegate") || called("ask_user_question")) {
+    return null;
+  }
+  if (options.unfinishedOnExitTasks || options.goalActive) return null;
+  if (!options.plan) return null;
+  const remaining = options.plan
+    .filter(step => step.status === "pending" || step.status === "in_progress")
+    .map(step => step.step.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+  return remaining.length > 0 ? remaining : null;
+}
+
 function compactDiagnostics(phaseDetail?: string | null): Record<string, unknown> | null {
   if (!phaseDetail) return null;
   return { auto_compact_phase_detail: phaseDetail };
@@ -591,6 +623,8 @@ export class TurnRunner {
       let samplingIndex = 0;
       let steeringForSampling = false;
       let forceRescueNextBuild = false;
+      let planGuardFired = 0;
+      const turnToolNames = new Set<string>();
       let contextLengthRecoveryCount = 0;
       let imageNoticeSent = false;
       let initialRecoveryAttempt = await this.currentRecoveryAttempt(session);
@@ -788,6 +822,7 @@ export class TurnRunner {
           }
           const contentText = streamResult.content;
           parsedToolCalls = streamResult.tool_calls;
+          for (const call of parsedToolCalls) turnToolNames.add(call.name);
           const reasoningContent = streamResult.reasoning_content;
 
           if (contentText || parsedToolCalls.length > 0 || reasoningContent !== null) {
@@ -904,6 +939,12 @@ export class TurnRunner {
 
         if (parsedToolCalls.length === 0 && steeringItem === null) {
           if (this.taskNotifications && (await this.taskNotifications.deliver(session)) > 0) {
+            continue;
+          }
+          const planReminder = await this.planGuardReminder(session, turnToolNames, planGuardFired);
+          if (planReminder) {
+            planGuardFired += 1;
+            await session.persistMessage("user", planReminder, { meta: { kind: "plan_guard" } });
             continue;
           }
           break;
@@ -1116,6 +1157,50 @@ export class TurnRunner {
       input: text,
       mode: "steering",
     });
+  }
+
+  /** Plan-Guard: compose the one-shot continuation reminder for a turn about
+   *  to end with unfinished plan steps, or null when any safety rail passes. */
+  private async planGuardReminder(
+    session: JsonlSessionStore,
+    turnToolNames: ReadonlySet<string>,
+    firedCount: number,
+  ): Promise<string | null> {
+    try {
+      let unfinishedOnExitTasks = false;
+      if (this.taskNotifications && session.sessionId) {
+        const records = await this.taskNotifications.store.relevant(session.sessionId);
+        unfinishedOnExitTasks = Object.values(records).some(
+          record =>
+            record &&
+            record.notify === "on_exit" &&
+            !TERMINAL_STATES.has(String(record.status ?? "")),
+        );
+      }
+      let goalActive = false;
+      try {
+        const goal = await session.getGoal();
+        goalActive = Boolean(goal && goal.status === "active");
+      } catch {}
+      const plan = loadPlanIfExists(session.sessionBasePath);
+      const remaining = evaluatePlanGuard({
+        plan,
+        goalActive,
+        unfinishedOnExitTasks,
+        turnToolNames,
+        guardFiredCount: firedCount,
+      });
+      if (!remaining) return null;
+      return (
+        `<runtime_notification kind="plan_guard">\n` +
+        "Plan-Guard: this session's plan still has unfinished steps:\n" +
+        remaining.map((step, index) => `${index + 1}. ${step}`).join("\n") +
+        "\nClose-out rule: continue and finish these steps (verify the actual artifacts, or mark them completed/cancelled in the plan) before reporting to the user; pause and ask only if genuinely blocked on a user decision.\n" +
+        "</runtime_notification>"
+      );
+    } catch {
+      return null;
+    }
   }
 
   private async buildContext(

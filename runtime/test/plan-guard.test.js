@@ -1,0 +1,248 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  AgentRuntime,
+  CompactionService,
+  ContextBudget,
+  ContextEstimator,
+  ContextManager,
+  DefaultToolRegistry,
+  JsonlSessionStore,
+  MessageStreamParser,
+  ToolCallProcessor,
+  ToolExecutor,
+  ToolResultNormalizer,
+  ToolSpec,
+  TurnRunner,
+  evaluatePlanGuard,
+  INTERNAL_MESSAGE_KINDS,
+} from "../dist/index.js";
+
+class ScriptedChatClient {
+  constructor(steps) {
+    this.model = "scripted-model";
+    this.steps = [...steps];
+    this.seenMessages = [];
+  }
+  async create(messages) {
+    this.seenMessages.push(messages);
+    const step = this.steps.shift() || { content: "Summary handoff." };
+    return {
+      content: step.content || "",
+      tool_calls: step.tool_calls || [],
+      usage: { input_tokens: 100, output_tokens: 20, cached_tokens: 0, reasoning_tokens: 0 },
+      reasoning_content: null,
+      finish_reason: "stop",
+    };
+  }
+  async *stream(messages) {
+    this.seenMessages.push(messages);
+    const step = this.steps.shift() || { content: "Summary handoff." };
+    if (step.tool_calls) {
+      for (const tc of step.tool_calls) {
+        yield { kind: "tool_start", tool_call_id: tc.id, tool_name: tc.name };
+        yield { kind: "tool_arguments_delta", tool_call_id: tc.id, tool_name: tc.name, arguments: tc.arguments };
+        yield { kind: "tool_end", tool_call_id: tc.id, tool_name: tc.name };
+      }
+    }
+    if (step.content) yield { kind: "text_delta", text: step.content };
+    yield { kind: "usage", usage: { input_tokens: 80, output_tokens: 15, cached_tokens: 0, reasoning_tokens: 0 } };
+    yield { kind: "done", finish_reason: "stop" };
+  }
+}
+
+
+function guardMessages(messages) {
+  return messages.filter(
+    m => m.role === "user" && String(m.content || "").startsWith("<runtime_notification") && String(m.content || "").includes('kind="plan_guard"'),
+  );
+}
+
+function writePlanFile(sessionBase, plan) {
+  fs.writeFileSync(
+    path.join(sessionBase, "plan.json"),
+    JSON.stringify({ schema_version: "2.0", plan }, null, 2) + "\n",
+  );
+}
+
+async function harness(t, steps, options = {}) {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "rind-plan-guard-"));
+  t.after(() => fs.promises.rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+  const client = new ScriptedChatClient(steps);
+  const contextManager = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget()),
+  });
+  const registry = new DefaultToolRegistry([
+    new ToolSpec({
+      name: "echo_tool",
+      description: "Echoes text",
+      parameters: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },
+      handler: async args => JSON.stringify({ ok: true, tool: "echo_tool", data: { echoed: args.msg } }),
+    }),
+    new ToolSpec({
+      name: "update_plan",
+      description: "Maintains the session plan",
+      parameters: { type: "object", properties: { plan: { type: "array" } }, required: ["plan"] },
+      handler: async args => {
+        writePlanFile(store.sessionBasePath, args.plan);
+        return JSON.stringify({ ok: true });
+      },
+    }),
+  ]);
+  const processor = new ToolCallProcessor({
+    toolExecutor: new ToolExecutor(registry),
+    toolResultNormalizer: new ToolResultNormalizer(),
+  });
+  const turnRunner = new TurnRunner({
+    chatClient: client,
+    toolProcessor: processor,
+    streamParser: new MessageStreamParser(),
+    toolSchemas: registry.schemas,
+    contextManager,
+    compactionService: new CompactionService(),
+    ...options,
+  });
+  const runtime = new AgentRuntime({
+    turnRunner,
+    sessionStore: store,
+    goalEnabled: false,
+  });
+  return { store, client, runtime };
+}
+
+test("evaluatePlanGuard: caps fires, rails pass, only pending/in_progress steps listed (top 5)", () => {
+  const plan = [
+    { step: "first", status: "completed" },
+    { step: "  do this  ", status: "in_progress" },
+    { step: "", status: "pending" },
+    { step: "then that", status: "pending" },
+    { step: "extra one", status: "pending" },
+    { step: "dropped", status: "cancelled" },
+  ];
+  const base = { goalActive: false, unfinishedOnExitTasks: false, guardFiredCount: 0 };
+  assert.deepEqual(
+    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"] }),
+    ["do this", "then that", "extra one"],
+    "unfinished steps only, whitespace trimmed, blanks dropped",
+  );
+  const many = Array.from({ length: 6 }, (_, i) => ({ step: `step ${i}`, status: "pending" }));
+  assert.equal(evaluatePlanGuard({ ...base, plan: many, turnToolNames: [] }).length, 5, "top 5 only");
+  assert.equal(evaluatePlanGuard({ ...base, plan, turnToolNames: [], guardFiredCount: 2 }), null, "cap (default 2) blocks firing");
+  for (const names of [["delegate"], ["ask_user_question"], ["bash", "delegate"]]) {
+    assert.equal(evaluatePlanGuard({ ...base, plan, turnToolNames: names }), null, `rail: ${names.join(",")}`);
+  }
+  assert.equal(evaluatePlanGuard({ ...base, plan, turnToolNames: [], goalActive: true }), null, "active /goal defers");
+  assert.equal(
+    evaluatePlanGuard({ ...base, plan, turnToolNames: [], unfinishedOnExitTasks: true }),
+    null,
+    "pending on_exit tasks defer",
+  );
+  assert.equal(evaluatePlanGuard({ ...base, plan: null, turnToolNames: [] }), null, "no plan file");
+  assert.equal(
+    evaluatePlanGuard({ ...base, plan: [{ step: "only", status: "completed" }], turnToolNames: [] }),
+    null,
+    "fully done plan",
+  );
+  // Set input (integration shape) behaves like array input.
+  assert.deepEqual(
+    evaluatePlanGuard({ ...base, plan, turnToolNames: new Set(["bash"]) }),
+    ["do this", "then that", "extra one"],
+    "Set of tool names accepted",
+  );
+});
+
+test("plan_guard fires once for an unfinished plan; the model can close it out by completing the plan", async t => {
+  const steps = [
+    { content: "Planning to wrap up." },
+    {
+      tool_calls: [
+        {
+          id: "tc_1",
+          name: "update_plan",
+          arguments: JSON.stringify({
+            plan: [
+              { step: "write the summary file", status: "completed" },
+              { step: "verify the artifact", status: "completed" },
+            ],
+          }),
+        },
+      ],
+      content: "Steps finished and verified.",
+    },
+  ];
+  const { store, client, runtime } = await harness(t, steps);
+  await store.persistUserInput("Do the work", { content: "Do the work" });
+  writePlanFile(store.sessionBasePath, [
+    { step: "write the summary file", status: "in_progress" },
+    { step: "verify the artifact", status: "pending" },
+  ]);
+  const events = [];
+  for await (const event of runtime.runTurn({ query: "Do the work" })) events.push(event);
+  assert.ok(events.some(e => e.type === "turn_completed"), "turn completes");
+  assert.equal(events.filter(e => e.type === "turn_failed").length, 0);
+
+  assert.ok(INTERNAL_MESSAGE_KINDS.has("plan_guard"), "plan_guard is a registered internal kind (TUI/replay isolation)");
+  const persisted = await store.getMessagesSlice({ includeInternal: true });
+  const guards = guardMessages(persisted);
+  assert.equal(guards.length, 1, "exactly one plan_guard reminder persisted (round 2 completed the plan)");
+  assert.match(String(guards[0].content), /1\. write the summary file/);
+  assert.match(String(guards[0].content), /2\. verify the artifact/);
+  assert.match(String(guards[0].content), /Close-out rule/);
+  assert.match(String(guards[0].content), /^<runtime_notification/);
+  assert.equal(client.seenMessages.length, 3, "round 2 is the update_plan iteration (guard only evaluates no-tool-call rounds); plan now complete -> turn ends");
+  assert.ok(
+    client.seenMessages.some(messages => messages.some(m => String(m.content || "").includes("plan_guard"))),
+    "reminder reached the model view",
+  );
+  // Public (non-internal) view stays clean.
+  const publicView = await store.getMessagesSlice();
+  assert.ok(!publicView.some(m => String(m.content || "").includes("plan_guard")), "internal-only kind hidden from public view");
+  // No user-facing event carries the guard text.
+  assert.ok(!JSON.stringify(events).includes("Plan-Guard"), "guard text never leaks into turn events");
+});
+
+test("plan_guard caps at two reminders when the model keeps ending with an unfinished plan", async t => {
+  const steps = [
+    { content: "Wrapping up early." },
+    { content: "Still wrapping up." },
+    { content: "Fallback close-out." },
+  ];
+  const { store, client, runtime } = await harness(t, steps);
+  await store.persistUserInput("Do the work", { content: "Do the work" });
+  writePlanFile(store.sessionBasePath, [{ step: "never finished", status: "pending" }]);
+  const events = [];
+  for await (const event of runtime.runTurn({ query: "Do the work" })) events.push(event);
+  assert.ok(events.some(e => e.type === "turn_completed"), "capped turn still ends");
+  assert.equal(client.seenMessages.length, 3, "three sampling rounds: fire, fire, cap -> end");
+  const guards = guardMessages(await store.getMessagesSlice({ includeInternal: true }));
+  assert.equal(guards.length, 2, "hard cap of 2 reminders, no infinite loop");
+});
+
+test("plan_guard stays silent: no plan, completed plan, or corrupt plan file (single sampling round each)", async t => {
+  const mk = () => harness(t, [{ content: "Straight reply." }]);
+
+  const none = await mk();
+  await none.store.persistUserInput("hi", { content: "hi" });
+  for await (const _ of none.runtime.runTurn({ query: "hi" })) void _;
+  assert.equal(none.client.seenMessages.length, 1, "no plan -> single round");
+  assert.deepEqual(guardMessages(await none.store.getMessagesSlice({ includeInternal: true })), []);
+
+  const done = await mk();
+  await done.store.persistUserInput("hi", { content: "hi" });
+  writePlanFile(done.store.sessionBasePath, [{ step: "all done", status: "completed" }]);
+  for await (const _ of done.runtime.runTurn({ query: "hi" })) void _;
+  assert.equal(done.client.seenMessages.length, 1, "completed plan -> single round");
+
+  const corrupt = await mk();
+  await corrupt.store.persistUserInput("hi", { content: "hi" });
+  fs.writeFileSync(path.join(corrupt.store.sessionBasePath, "plan.json"), "{ not json");
+  const corruptEvents = [];
+  for await (const event of corrupt.runtime.runTurn({ query: "hi" })) corruptEvents.push(event);
+  assert.ok(corruptEvents.some(e => e.type === "turn_completed"), "corrupt plan does not fail the turn");
+  assert.equal(corrupt.client.seenMessages.length, 1, "corrupt plan treated as absent -> single round");
+});

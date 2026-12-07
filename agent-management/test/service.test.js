@@ -84,7 +84,7 @@ test("three levels of delegation wait for grandchildren and deliver back through
   assert.equal(f.starts[3].input.task.id, mid.taskId);
   assert.equal(f.starts[3].input.session.id, f.starts[1].input.session.id, "continuations preserve session identity");
   assert.equal(f.starts[3].input.delivery, true, "resumed delegation run marks turn as delivery");
-  assert.match(f.starts[3].input.input, new RegExp("a1 · task " + leaf.taskId + " · delivered: Leaf delivery"));
+  assert.match(f.starts[3].input.input, new RegExp("a1 · task " + leaf.taskId + " · brief: Implement · delivered: Leaf delivery"));
   f.starts[3].finish({ content: "Integrated child" });
   await eventually(() => f.starts.length === 5);
   assert.equal(f.starts[4].input.task.id, root.id);

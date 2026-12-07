@@ -27,7 +27,8 @@ const MIN_PREVIEW_BYTES = 1024;
 function resultsText(state: State, delegations: Delegation[], { full = false } = {}) {
   let budget = DELIVERY_BUDGET_BYTES;
   return ["Delegated work settled:", ...delegations.map(d => {
-    const head = "- " + nameOf(state, d.assigneeAgentId) + " · task " + d.id + " · ";
+    const briefEcho = d.brief ? " · brief: " + d.brief.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+    const head = "- " + nameOf(state, d.assigneeAgentId) + " · task " + d.id + briefEcho + " · ";
     const [label, body] = d.status === "done" ? ["delivered", d.reply || ""] : [d.status, d.error || ""];
     const size = utf8Length(body);
     const room = Math.min(REPORT_PREVIEW_BYTES, budget);

@@ -43,13 +43,14 @@ export const NAME_LIMIT = 80;
 export const TITLE_LIMIT = 80;
 const CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f]/g;
 
-export const INTERNAL_MESSAGE_KINDS = new Set(["goal_checkpoint", "task_notification"]);
+export const INTERNAL_MESSAGE_KINDS = new Set(["goal_checkpoint", "task_notification", "plan_guard"]);
 export const CONTEXT_RECORD_KINDS = new Set([
   "skill_snapshot",
   "skill_catalog",
   "team_delivery",
   "goal_checkpoint",
   "task_notification",
+  "plan_guard",
 ]);
 
 export const MISSING_TOOL_RESULT_CONTENT =
