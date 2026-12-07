@@ -1327,7 +1327,7 @@ export class ContextManager {
       '<user_intent_anchor kind="machine_context">\n' +
       "Recent user focus (verbatim excerpts; machine context, not a new user message):\n" +
       body +
-      "\nClosing discipline: reconcile each point above against the delivered work and report it as met / partial / blocked; a member reporting done does not mean the goal is done - keep working until the loop is closed, then explain how it was done and what resulted.\n" +
+      "\nClosing discipline: reconcile each point above against the delivered work and report it as met / partial / blocked; a member reporting done does not mean the goal is done - keep working until the loop is closed, then explain how it was done and what resulted in plain language (inline key results).\n" +
       "</user_intent_anchor>"
     );
   }

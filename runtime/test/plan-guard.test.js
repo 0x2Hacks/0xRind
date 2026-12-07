@@ -246,3 +246,44 @@ test("plan_guard stays silent: no plan, completed plan, or corrupt plan file (si
   assert.ok(corruptEvents.some(e => e.type === "turn_completed"), "corrupt plan does not fail the turn");
   assert.equal(corrupt.client.seenMessages.length, 1, "corrupt plan treated as absent -> single round");
 });
+
+
+test("evaluatePlanGuard uses turn-based freshness (immune to long background tasks, skips stale old plans)", () => {
+  const plan = [{ step: "Finish integration", status: "in_progress" }];
+  // 0 real user turns since plan (e.g. long 6-hour background task wakeup): still active
+  assert.deepEqual(
+    evaluatePlanGuard({
+      plan,
+      goalActive: false,
+      unfinishedOnExitTasks: false,
+      turnToolNames: new Set(),
+      guardFiredCount: 0,
+      realUserTurnsSincePlan: 0,
+    }),
+    ["Finish integration"],
+  );
+  // 1 real user turn since plan (e.g. user said "continue"): still active
+  assert.deepEqual(
+    evaluatePlanGuard({
+      plan,
+      goalActive: false,
+      unfinishedOnExitTasks: false,
+      turnToolNames: new Set(),
+      guardFiredCount: 0,
+      realUserTurnsSincePlan: 1,
+    }),
+    ["Finish integration"],
+  );
+  // >= 2 real user turns since plan without update_plan: stale abandoned plan -> pass through
+  assert.equal(
+    evaluatePlanGuard({
+      plan,
+      goalActive: false,
+      unfinishedOnExitTasks: false,
+      turnToolNames: new Set(),
+      guardFiredCount: 0,
+      realUserTurnsSincePlan: 2,
+    }),
+    null,
+  );
+});

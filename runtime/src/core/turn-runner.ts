@@ -1,3 +1,4 @@
+import { statSync as _planStatSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
@@ -51,6 +52,7 @@ import {
   parseToolArgs,
   validateCompactHandoffBoundary,
   validateModelMessageBoundary,
+  COMPACT_CONTINUATION_USER_CONTENT,
   TERMINAL_STATES,
   type ChatClient,
   type ImageAttachment,
@@ -463,9 +465,18 @@ export function evaluatePlanGuard(options: {
   turnToolNames: readonly string[] | ReadonlySet<string>;
   guardFiredCount: number;
   guardCap?: number;
+  realUserTurnsSincePlan?: number;
+  maxStaleUserTurns?: number;
 }): string[] | null {
   const cap = Math.max(1, options.guardCap ?? 2);
   if (options.guardFiredCount >= cap) return null;
+  const maxStale = Math.max(0, options.maxStaleUserTurns ?? 1);
+  if (
+    typeof options.realUserTurnsSincePlan === "number" &&
+    options.realUserTurnsSincePlan > maxStale
+  ) {
+    return null;
+  }
   const toolNames = options.turnToolNames;
   const called = (name: string): boolean =>
     typeof (toolNames as ReadonlySet<string>).has === "function"
@@ -1183,12 +1194,36 @@ export class TurnRunner {
         goalActive = Boolean(goal && goal.status === "active");
       } catch {}
       const plan = loadPlanIfExists(session.sessionBasePath);
+      let realUserTurnsSincePlan = 0;
+      if (plan && !turnToolNames.has("update_plan") && session.sessionBasePath) {
+        try {
+          const planMtimeMs = _planStatSync(path.join(session.sessionBasePath, "plan.json")).mtimeMs;
+          const visible = await session.getMessagesSlice({ includeInternal: false });
+          for (const msg of visible) {
+            if (msg.role !== "user") continue;
+            const mMeta = (msg.meta as Record<string, unknown> | undefined) || {};
+            if (mMeta.kind === "team_delivery" || mMeta.kind === "skill_snapshot" || mMeta.kind === "skill_catalog") {
+              continue;
+            }
+            const content = typeof msg.content === "string" ? msg.content.trim() : "";
+            if (!content || content === COMPACT_CONTINUATION_USER_CONTENT) continue;
+            if (content.startsWith("<runtime_notification") || content.startsWith('{"runtime_notification":') || content.startsWith("Delegated work settled:")) {
+              continue;
+            }
+            const tsMs = Date.parse(String(msg.ts ?? ""));
+            if (Number.isFinite(tsMs) && tsMs > planMtimeMs) {
+              realUserTurnsSincePlan += 1;
+            }
+          }
+        } catch {}
+      }
       const remaining = evaluatePlanGuard({
         plan,
         goalActive,
         unfinishedOnExitTasks,
         turnToolNames,
         guardFiredCount: firedCount,
+        realUserTurnsSincePlan,
       });
       if (!remaining) return null;
       return (
