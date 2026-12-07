@@ -73,6 +73,7 @@ import {
   JsonlSessionStore,
   buildPlanSnapshot,
   loadPlanIfExists,
+  CONTEXT_RECORD_KINDS,
 } from "../infrastructure/persistence/session-store.js";
 import {
   appendUsageRecord,
@@ -1191,18 +1192,22 @@ export class TurnRunner {
       let goalActive = false;
       try {
         const goal = await session.getGoal();
-        goalActive = Boolean(goal && goal.status === "active");
+        // Any non-complete goal (active/paused/blocked) defers Plan-Guard: while
+        // the goal machinery owns the session, plan close-out is its business.
+        goalActive = Boolean(goal && goal.status !== "complete");
       } catch {}
       const plan = loadPlanIfExists(session.sessionBasePath);
       let realUserTurnsSincePlan = 0;
       if (plan && !turnToolNames.has("update_plan") && session.sessionBasePath) {
         try {
           const planMtimeMs = _planStatSync(path.join(session.sessionBasePath, "plan.json")).mtimeMs;
-          const visible = await session.getMessagesSlice({ includeInternal: false });
+          // includeIds backfills ts; projected user messages keep internal kinds only
+          // as _rind_meta (skill_snapshot/team_delivery/skill_catalog), never as meta.
+          const visible = await session.getMessagesSlice({ includeInternal: false, includeIds: true });
           for (const msg of visible) {
             if (msg.role !== "user") continue;
-            const mMeta = (msg.meta as Record<string, unknown> | undefined) || {};
-            if (mMeta.kind === "team_delivery" || mMeta.kind === "skill_snapshot" || mMeta.kind === "skill_catalog") {
+            const mMeta = (msg._rind_meta || msg.meta) as Record<string, unknown> | undefined || {};
+            if (typeof mMeta.kind === "string" && CONTEXT_RECORD_KINDS.has(mMeta.kind)) {
               continue;
             }
             const content = typeof msg.content === "string" ? msg.content.trim() : "";

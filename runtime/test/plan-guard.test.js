@@ -68,6 +68,16 @@ function writePlanFile(sessionBase, plan) {
   );
 }
 
+// Deterministically position plan.json's mtime. fs mtimes on this host trail
+// Date.now() by ~0.3-2.3ms, which makes millisecond-adjacent "persisted before
+// vs after the plan" orderings flaky; an explicit utimes timestamp is the only
+// stable ordering. Pass an absolute epoch-ms timestamp (e.g. Date.now() + 5000
+// to place the plan in the future, so earlier fixture messages predate it).
+function datePlanFile(sessionBase, atMs) {
+  const at = new Date(atMs);
+  fs.utimesSync(path.join(sessionBase, "plan.json"), at, at);
+}
+
 async function harness(t, steps, options = {}) {
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "rind-plan-guard-"));
   t.after(() => fs.promises.rm(tmp, { recursive: true, force: true }));
@@ -181,6 +191,7 @@ test("plan_guard fires once for an unfinished plan; the model can close it out b
     { step: "write the summary file", status: "in_progress" },
     { step: "verify the artifact", status: "pending" },
   ]);
+  datePlanFile(store.sessionBasePath, Date.now() + 5000);
   const events = [];
   for await (const event of runtime.runTurn({ query: "Do the work" })) events.push(event);
   assert.ok(events.some(e => e.type === "turn_completed"), "turn completes");
@@ -215,6 +226,7 @@ test("plan_guard caps at two reminders when the model keeps ending with an unfin
   const { store, client, runtime } = await harness(t, steps);
   await store.persistUserInput("Do the work", { content: "Do the work" });
   writePlanFile(store.sessionBasePath, [{ step: "never finished", status: "pending" }]);
+  datePlanFile(store.sessionBasePath, Date.now() + 5000);
   const events = [];
   for await (const event of runtime.runTurn({ query: "Do the work" })) events.push(event);
   assert.ok(events.some(e => e.type === "turn_completed"), "capped turn still ends");
@@ -286,4 +298,95 @@ test("evaluatePlanGuard uses turn-based freshness (immune to long background tas
     }),
     null,
   );
+});
+
+// Integration over the real persistence path: planGuardReminder reads projected
+// messages (includeIds:true backfills ts; internal kinds survive as _rind_meta
+// on user-role messages), so the turn counter must work against that projection.
+test("plan_guard freshness integrates with real persistence: stale plans pass, snapshots never count", async t => {
+  const fireSteps = [
+    { content: "Wrapping up." },
+    {
+      tool_calls: [
+        {
+          id: "tc_pg_close",
+          name: "update_plan",
+          arguments: JSON.stringify({ plan: [{ step: "never finished", status: "completed" }] }),
+        },
+      ],
+      content: "Marked the plan complete.",
+    },
+    { content: "Done — plan closed out." },
+  ];
+
+  // Fixture: persist a kickoff (materializes the session dir), write the plan,
+  // then place the plan's mtime at kickoffWallClock + offsetMs. Fire assertions
+  // hold for any counted-turn total <= maxStale (0 or 1); the stale assertion
+  // deterministically reaches >= 2 counted turns.
+  const mkFresh = async (t, steps, offsetMs) => {
+    const h = await harness(t, steps);
+    const t0 = Date.now();
+    await h.store.persistUserInput("kickoff", { content: "kickoff" });
+    writePlanFile(h.store.sessionBasePath, [{ step: "never finished", status: "pending" }]);
+    datePlanFile(h.store.sessionBasePath, t0 + offsetMs);
+    return h;
+  };
+
+  // Case 1 — plan placed in the future (+5s): kickoff and the in-turn query both
+  // predate it -> 0 counted turns -> guard still fires on the quiet round.
+  {
+    const { store, client, runtime } = await mkFresh(t, fireSteps, 5000);
+    for await (const _ of runtime.runTurn({ query: "continue" })) void _;
+    assert.equal(client.seenMessages.length, 3, "0 turns since plan -> guard fires, then update_plan close-out");
+    assert.equal(guardMessages(await store.getMessagesSlice({ includeInternal: true })).length, 1);
+  }
+
+  // Case 2 — skill_snapshot / team_delivery messages persisted after the plan
+  // arrive as role=user with _rind_meta and must NOT count as real user turns.
+  {
+    const { store, client, runtime } = await mkFresh(t, fireSteps, 8);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    await store.persistMessage("user", "## $skill-body\nDeploy checklist markdown...", { meta: { kind: "skill_snapshot" } });
+    await store.persistMessage("user", "## $another-skill\nMore skill text...", { meta: { kind: "skill_snapshot" } });
+    await store.persistMessage("user", "Delegated work settled: member-a report", { meta: { kind: "team_delivery" } });
+    for await (const _ of runtime.runTurn({ query: "continue" })) void _;
+    assert.equal(client.seenMessages.length, 3, "internal-kind messages do not pollute the counter -> guard fires, then close-out");
+    assert.equal(guardMessages(await store.getMessagesSlice({ includeInternal: true })).length, 1);
+  }
+
+  // Case 3 — 2 real user turns persisted after the plan + the driving query:
+  // stale plan -> guard passes through even though the steps are unfinished.
+  {
+    const { store, client, runtime } = await mkFresh(t, [{ content: "Straight reply." }], 8);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    await store.persistMessage("user", "first follow-up request");
+    await store.persistMessage("user", "second follow-up request");
+    const events = [];
+    for await (const event of runtime.runTurn({ query: "third follow-up" })) events.push(event);
+    assert.ok(events.some(e => e.type === "turn_completed"), "stale-plan turn still completes");
+    assert.equal(client.seenMessages.length, 1, "2+ real turns since plan -> guard silent");
+    assert.deepEqual(guardMessages(await store.getMessagesSlice({ includeInternal: true })), []);
+  }
+
+  // Case 4 — paused/blocked goals defer the guard via the goal rail itself
+  // (counted turns are 0 here); a no-goal control on the same fixture fires once.
+  for (const status of [null, "paused", "blocked"]) {
+    const { store, client, runtime } = await mkFresh(t, fireSteps, 5000);
+    if (status) {
+      await store.setGoal("Ship the release");
+      await store.setGoalStatus(status);
+    }
+    const events = [];
+    for await (const event of runtime.runTurn({ query: "continue" })) events.push(event);
+    assert.ok(events.some(e => e.type === "turn_completed"), `goal ${status}: turn completes`);
+    const guards = guardMessages(await store.getMessagesSlice({ includeInternal: true }));
+    if (status === null) {
+      assert.equal(client.seenMessages.length, 3, "goal control (no goal): guard fires, then close-out");
+      assert.equal(guards.length, 1, "goal control (no goal): guard fired once");
+    } else {
+      // Defer means the turn simply ends after the quiet round: no reminder, no extra sampling.
+      assert.equal(client.seenMessages.length, 1, `goal ${status}: guard deferred, turn ends quietly`);
+      assert.deepEqual(guards, [], `goal ${status}: no reminder persisted`);
+    }
+  }
 });
