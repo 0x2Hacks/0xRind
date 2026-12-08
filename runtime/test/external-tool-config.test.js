@@ -755,3 +755,218 @@ test("stdio transport: oversized ok:false contract stays an error, bounded under
   assert.ok(reply.error.message.includes("[message truncated"));
   assert.ok(Buffer.byteLength(JSON.stringify(reply), "utf8") <= 16384, "bounded reply stays under the byte cap");
 });
+
+// ===== Ancestor discovery (team-repo layouts) =====
+
+const writeLayer = (dir, services) => {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "external-tools.json");
+  fs.writeFileSync(file, JSON.stringify({ version: 1, services }));
+  return file;
+};
+
+test("ancestors: <Team>/.rind config is inherited by <Team>/agents/<seat> workspaces", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "TeamA");
+  const seat = path.join(team, "agents", "eng-1");
+  fs.mkdirSync(seat, { recursive: true });
+  writeLayer(path.join(team, ".rind"), [stdioService()]);
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath: path.join(root, "user-config.json"),
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(
+    loaded.slots.map(slot => slot.serviceName),
+    ["alpha"],
+    "team-root config mounts for the seat workspace without cwd_prefixes",
+  );
+  assert.deepEqual(loaded.warnings, []);
+});
+
+test("ancestors: multi-layer merge is outer->inner with innermost-wins slot replacement", t => {
+  const root = mkWorkspace(t);
+  const t3 = path.join(root, "Timing3");
+  const mid = path.join(t3, "prod_team");
+  const seat = path.join(mid, "agents", "main-agent");
+  fs.mkdirSync(seat, { recursive: true });
+  writeLayer(path.join(t3, ".rind"), [
+    stdioService({ tools: [toolDecl("alpha", "a")] }),
+    stdioService({ name: "gamma" }),
+  ]);
+  writeLayer(path.join(mid, ".rind"), [
+    stdioService({ tools: [toolDecl("alpha", "mid")] }),
+  ]);
+  writeLayer(path.join(seat, ".rind"), [
+    stdioService({ tools: [toolDecl("alpha", "b")] }),
+    stdioService({ name: "beta" }),
+  ]);
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath: null,
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(
+    loaded.slots.map(slot => slot.serviceName),
+    ["alpha", "gamma", "beta"],
+    "innermost alpha replaces outer slots wholesale; unrelated services coexist in first-seen order",
+  );
+  const alphaTools = loaded.slots.find(slot => slot.serviceName === "alpha").specs("s").map(spec => spec.name);
+  assert.deepEqual(alphaTools, ["alpha_b"], "innermost layer's tool set wins (a and mid gone)");
+});
+
+test("ancestors: cwd_prefixes gate per-seat mounting with warnings for misses", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "TeamB");
+  const seat = path.join(team, "agents", "seat1");
+  const special = path.join(team, "agents", "special");
+  fs.mkdirSync(seat, { recursive: true });
+  fs.mkdirSync(special, { recursive: true });
+  writeLayer(path.join(team, ".rind"), [
+    stdioService({ name: "open" }),
+    stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: [special] } }),
+  ]);
+  const atSeat = loadExternalToolConfigSlots({
+    userConfigPath: null,
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(atSeat.slots.map(slot => slot.serviceName), ["open"], "unmatched ancestor cwd_prefixes do not mount");
+  assert.ok(atSeat.warnings.some(w => w.includes('"gated"') && w.includes("cwd_prefixes")));
+  const atSpecial = loadExternalToolConfigSlots({
+    userConfigPath: null,
+    workspaceRoot: special,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(
+    atSpecial.slots.map(slot => slot.serviceName),
+    ["open", "gated"],
+    "matching seat mounts the gated service",
+  );
+});
+
+test("ancestors: userConfigPath inside the walked tree is loaded exactly once", t => {
+  const root = mkWorkspace(t);
+  const seat = path.join(root, "projects", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  // User-level config sits at <root>/.rind/external-tools.json (RIND_HOME under
+  // the walk). It carries one broken tool (produces a warning) and one good one:
+  // if the ancestor walk re-loaded it, the warning would appear twice.
+  const userConfigPath = writeLayer(path.join(root, ".rind"), [
+    stdioService({
+      tools: [
+        { name: "noprefix_tool", description: "x", parameters: { type: "object", properties: {} } },
+        toolDecl("alpha", "ok"),
+      ],
+    }),
+  ]);
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath,
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  const prefixWarnings = loaded.warnings.filter(w => w.includes("noprefix_tool"));
+  assert.equal(prefixWarnings.length, 1, `user config parsed exactly once (warnings: ${JSON.stringify(loaded.warnings)})`);
+  assert.deepEqual(loaded.slots.map(slot => slot.serviceName), ["alpha"]);
+});
+
+test("ancestors: broken layer is skipped without blocking other layers", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "TeamC");
+  const seat = path.join(team, "agents", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  fs.mkdirSync(path.join(team, ".rind"), { recursive: true });
+  fs.writeFileSync(path.join(team, ".rind", "external-tools.json"), "{ this is not json");
+  writeLayer(path.join(seat, ".rind"), [stdioService({ name: "delta" })]);
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath: null,
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(loaded.slots.map(slot => slot.serviceName), ["delta"], "seat layer survives broken parent layer");
+  assert.ok(loaded.warnings.some(w => w.includes(path.join(team, ".rind", "external-tools.json"))));
+  assert.equal(loaded.warnings.length, 1, "exactly one warning (the broken team layer)");
+});
+
+test("ancestors: the real HOME layer never leaks into project discovery", t => {
+  const root = mkWorkspace(t);
+  const fakeHome = path.join(root, "home");
+  const seat = path.join(fakeHome, "projects", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  writeLayer(path.join(fakeHome, ".rind"), [stdioService({ name: "homemark" })]);
+  writeLayer(path.join(fakeHome, "projects", ".rind"), [stdioService({ name: "projmark" })]);
+  const prevHome = process.env.HOME;
+  process.env.HOME = fakeHome; // os.homedir() follows $HOME on posix
+  try {
+    // userConfigPath null (test scenario): the home layer must be skipped entirely.
+    const isolated = loadExternalToolConfigSlots({
+      userConfigPath: null,
+      workspaceRoot: seat,
+      builtinToolNames: BUILTIN_TOOL_NAMES,
+    });
+    assert.deepEqual(
+      isolated.slots.map(slot => slot.serviceName),
+      ["projmark"],
+      "home layer skipped; intermediate project layer still loads",
+    );
+    // Custom userConfigPath elsewhere: home layer is still treated as user territory.
+    const custom = loadExternalToolConfigSlots({
+      userConfigPath: path.join(root, "elsewhere", "external-tools.json"),
+      workspaceRoot: seat,
+      builtinToolNames: BUILTIN_TOOL_NAMES,
+    });
+    assert.deepEqual(custom.slots.map(slot => slot.serviceName), ["projmark"]);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
+});
+
+test("ancestors: a symlinked layer resolving to userConfigPath is skipped (canonical dedup)", t => {
+  const root = mkWorkspace(t);
+  const seat = path.join(root, "projects", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  const userConfigPath = writeLayer(path.join(root, ".rind"), [
+    stdioService({
+      tools: [
+        { name: "noprefix_tool", description: "x", parameters: { type: "object", properties: {} } },
+        toolDecl("alpha", "ok"),
+      ],
+    }),
+  ]);
+  // The seat layer is a symlink to the user config: same canonical file.
+  fs.mkdirSync(path.join(seat, ".rind"), { recursive: true });
+  fs.symlinkSync(userConfigPath, path.join(seat, ".rind", "external-tools.json"));
+  // A real sibling layer must still load normally.
+  writeLayer(path.join(root, "projects", ".rind"), [stdioService({ name: "midmark" })]);
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath,
+    workspaceRoot: seat,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.equal(loaded.warnings.filter(w => w.includes("noprefix_tool")).length, 1, "symlink layer not double-parsed");
+  assert.deepEqual(
+    loaded.slots.map(slot => slot.serviceName),
+    ["alpha", "midmark"],
+    "canonical-equal symlink layer skipped; real layers intact",
+  );
+});
+
+test("ancestors: discovery stops at the 64-level depth cap with a warning", t => {
+  const root = mkWorkspace(t);
+  let deep = path.join(root, ".rind");
+  fs.mkdirSync(deep, { recursive: true });
+  writeLayer(deep, [stdioService({ name: "toplayer" })]);
+  deep = root;
+  for (let i = 0; i < 70; i++) {
+    deep = path.join(deep, "d");
+    fs.mkdirSync(deep, { recursive: true });
+  }
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath: null,
+    workspaceRoot: deep,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.equal(loaded.slots.length, 0, "team layer beyond the cap is not discovered");
+  assert.ok(loaded.warnings.some(w => w.includes("ancestor discovery stopped after 64 levels")));
+});

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ExternalTool, HostToolDeclaration, parseLoopbackBaseUrl } from "./tools/control-tools.js";
 import type { ToolParametersSchema } from "./tools/registry.js";
@@ -7,14 +8,20 @@ import type { ToolParametersSchema } from "./tools/registry.js";
  * Multi-slot ExternalTool configuration loader (phase 1, Rind core).
  *
  * Reads an ordered list of user-configured external tool services from
- * `~/.rind/external-tools.json` plus an optional per-workspace
- * `<workspace>/.rind/external-tools.json` (same-name services are replaced as
- * a whole slot). The main agent-management slot is untouched: this module only
+ * `~/.rind/external-tools.json` plus every `.rind/external-tools.json` found
+ * walking from the workspace root up to the filesystem root (team-repo layouts
+ * like `<Team>/.rind/` inherited by `<Team>/agents/<seat>` workspaces).
+ * Layers merge outer -> inner with innermost-wins whole-slot replacement;
+ * `mount.cwd_prefixes` gates each service against the session workspace at
+ * every layer. The main agent-management slot is untouched: this module only
  * produces the extra slots (`extra[]`), and every failure degrades to a
  * warning — a broken config file must never block session startup.
  */
 
 export const EXTERNAL_TOOLS_CONFIG_FILENAME = "external-tools.json";
+
+/** Ancestor discovery stops after this many parent directories (loop guard). */
+const MAX_ANCESTOR_DEPTH = 64;
 
 const SERVICE_NAME_RE = /^[a-z][a-z0-9_-]{0,15}$/;
 const MAX_SLOTS = 8;
@@ -284,6 +291,73 @@ function matchesWorkspace(mount: { mode: string; cwdPrefixes: readonly string[] 
   });
 }
 
+/**
+ * Project-level `.rind/external-tools.json` ancestor discovery.
+ *
+ * Walks from `workspaceRoot` up to the filesystem root and returns the paths
+ * of every existing `<dir>/.rind/external-tools.json`, ordered outer -> inner
+ * (parent first, workspaceRoot itself last) so callers can merge with
+ * innermost-wins semantics. Skipped layers:
+ *  - any file that resolves to the same canonical path as `userConfigPath`
+ *    (already loaded as the user-level slot), and
+ *  - `<os.homedir()>/.rind/external-tools.json`, the user-level territory:
+ *    even when `userConfigPath` is null (tests, custom config paths) the real
+ *    home config must never leak into project-level discovery.
+ *
+ * Symlinks are resolved once via realpathSync so the parent chain is linear;
+ * the depth cap is a second guard against pathological layouts.
+ */
+function discoverAncestorConfigPaths(
+  workspaceRoot: string,
+  userConfigPath: string | null,
+  warnings: string[],
+): string[] {
+  let current: string;
+  try {
+    current = fs.realpathSync(workspaceRoot);
+  } catch {
+    // Draft sessions may point at a not-yet-created workspace; walk lexically.
+    current = path.resolve(workspaceRoot);
+  }
+  const skip = new Set<string>();
+  const reserve = (raw: string | null): void => {
+    if (!raw) return;
+    skip.add(path.resolve(raw));
+    try {
+      skip.add(fs.realpathSync(raw));
+    } catch {}
+  };
+  reserve(userConfigPath);
+  try {
+    reserve(path.join(os.homedir(), ".rind", EXTERNAL_TOOLS_CONFIG_FILENAME));
+  } catch {}
+
+  const found: string[] = [];
+  let depth = 0;
+  while (true) {
+    if (++depth > MAX_ANCESTOR_DEPTH) {
+      warnings.push(
+        `[external-tools] ancestor discovery stopped after ${MAX_ANCESTOR_DEPTH} levels at ${current}`,
+      );
+      break;
+    }
+    const candidate = path.join(current, ".rind", EXTERNAL_TOOLS_CONFIG_FILENAME);
+    try {
+      fs.statSync(candidate);
+      let canonical: string = candidate;
+      try {
+        canonical = fs.realpathSync(candidate);
+      } catch {}
+      if (!skip.has(candidate) && !skip.has(canonical)) found.push(candidate);
+    } catch {}
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  found.reverse();
+  return found;
+}
+
 function normalizeForPrefix(p: string): string {
   const resolved = path.resolve(p);
   return resolved === path.parse(resolved).root ? resolved : resolved.replace(/[\\/]+$/, "");
@@ -331,40 +405,48 @@ export function loadExternalToolConfigSlots(options: {
     warnings,
   );
 
-  // Project-level config: same-name services replace the user-level slot wholesale.
+  // Merge layers outer -> inner with innermost-wins whole-slot replacement:
+  // user config, then every ancestor .rind/external-tools.json from the
+  // farthest parent down to workspaceRoot itself. cwd_prefixes, when present,
+  // gate mounting against the session workspace at every layer (an ancestor
+  // config without them mounts for that directory and all of its descendants).
   const byName = new Map<string, ParsedService>();
-  for (const service of userServices) {
-    // cwd_prefixes, when present, gate mounting regardless of mode; without
-    // them "always"/"*" slots mount for every workspace.
+  const mountOrWarn = (service: ParsedService): void => {
     const mounted =
       service.mount.cwdPrefixes.length > 0
         ? options.workspaceRoot !== null && matchesWorkspace(service.mount, options.workspaceRoot)
         : true;
     if (mounted) byName.set(service.name, service);
     else warnings.push(`[external-tools] service "${service.name}" not mounted: workspace does not match mount.cwd_prefixes`);
+  };
+  for (const service of userServices) {
+    mountOrWarn(service);
   }
 
   if (options.workspaceRoot !== null) {
-    const projectPath = path.join(options.workspaceRoot, ".rind", EXTERNAL_TOOLS_CONFIG_FILENAME);
-    const projectConfig = readFileIfPresent(projectPath);
-    let projectValue: unknown = null;
-    if (projectConfig.error) {
-      warnings.push(`[external-tools] skipped config ${projectPath}: ${projectConfig.error}`);
-    } else if (projectConfig.present) {
-      try {
-        projectValue = JSON.parse(projectConfig.raw!);
-      } catch (exc) {
-        warnings.push(`[external-tools] skipped config ${projectPath}: ${(exc as Error).message}`);
+    for (const layerPath of discoverAncestorConfigPaths(options.workspaceRoot, options.userConfigPath, warnings)) {
+      const layerConfig = readFileIfPresent(layerPath);
+      let layerValue: unknown = null;
+      if (layerConfig.error) {
+        warnings.push(`[external-tools] skipped config ${layerPath}: ${layerConfig.error}`);
+        continue;
       }
-      const projectServices = parseServices(
-        projectValue,
-        projectPath,
+      if (!layerConfig.present) continue;
+      try {
+        layerValue = JSON.parse(layerConfig.raw!);
+      } catch (exc) {
+        warnings.push(`[external-tools] skipped config ${layerPath}: ${(exc as Error).message}`);
+        continue;
+      }
+      const layerServices = parseServices(
+        layerValue,
+        layerPath,
         options.builtinToolNames,
         options.reservedToolNames ?? new Set<string>(),
         warnings,
       );
-      for (const service of projectServices) {
-        byName.set(service.name, service);
+      for (const service of layerServices) {
+        mountOrWarn(service);
       }
     }
   }
