@@ -970,3 +970,166 @@ test("ancestors: discovery stops at the 64-level depth cap with a warning", t =>
   assert.equal(loaded.slots.length, 0, "team layer beyond the cap is not discovered");
   assert.ok(loaded.warnings.some(w => w.includes("ancestor discovery stopped after 64 levels")));
 });
+
+// ===== Local pre-call schema validation + upstream error extras (buildSpec hardening) =====
+
+test("buildSpec: local INVALID_ARGS pre-check blocks bad args before any upstream traffic", async t => {
+  const workspace = mkWorkspace(t);
+  const marker = path.join(workspace, "marker.txt");
+  const bridge = path.join(workspace, "bridge.cjs");
+  fs.writeFileSync(
+    bridge,
+    "const fs=require('node:fs');" +
+      `fs.appendFileSync(process.env.MARKER, "hit\\n");` +
+      "let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{" +
+      "const req=JSON.parse(raw);" +
+      `if(req.method==="alpha_query"){` +
+      "process.stdout.write(JSON.stringify({ok:true,result:{echo:req.params}}));" +
+      `}else if(req.method==="alpha_err"){` +
+      'process.stdout.write(JSON.stringify({ok:false,error:{code:"INVALID_PARAM",message:"bad params",allowed_params:["id","compare_with"],legal_methods:["sreg_list","sreg_show"],hint:"用 sreg_list 核对 id"}}));' +
+      `}else if(req.method==="alpha_bigerr"){` +
+      'process.stdout.write(JSON.stringify({ok:false,error:{code:"E_BIG",message:"m",hint:"x".repeat(4096),detail:{blob:"y".repeat(4096)}}}));' +
+      `}else{` +
+      'process.stdout.write(JSON.stringify({ok:false,error:{code:"ENOTFOUND",message:"unknown method"}}));' +
+      "}});",
+  );
+  const tool = new ExternalTool({
+    transport: "stdio",
+    serviceName: "alpha",
+    command: process.execPath,
+    args: [bridge],
+    env: { MARKER: marker },
+    timeoutMs: 5000,
+    maxResponseBytes: 65536,
+    tools: [
+      {
+        name: "alpha_query",
+        description: "d",
+        parameters: {
+          type: "object",
+          properties: {
+            q: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 15 },
+            status: { type: "string", enum: ["active", "archived"] },
+            flag: { type: "boolean" },
+          },
+          required: ["q"],
+          additionalProperties: false,
+        },
+      },
+      { name: "alpha_err", description: "d", parameters: { type: "object", properties: {}, required: [] } },
+      { name: "alpha_bigerr", description: "d", parameters: { type: "object", properties: {}, required: [] } },
+    ],
+  });
+  const specs = tool.specs("sess-1");
+  const query = specs.find(spec => spec.name === "alpha_query");
+  const markerAbsent = () => assert.ok(!fs.existsSync(marker), "upstream must not be invoked on local rejection");
+
+  // required missing
+  const r1 = await query.handler({ limit: 3 });
+  assert.match(String(r1), /INVALID_ARGS/);
+  assert.ok(String(r1).includes('missing required parameter \\"q\\"'), String(r1));
+  markerAbsent();
+
+  // additionalProperties: false unknown key + allowed list
+  const r2 = await query.handler({ q: "x", bogus: 1 });
+  assert.match(String(r2), /INVALID_ARGS/);
+  assert.ok(String(r2).includes('unknown parameter(s) \\"bogus\\"'), String(r2));
+  assert.ok(String(r2).includes('allowed: [\\"q\\", \\"limit\\", \\"status\\", \\"flag\\"]'), String(r2));
+  markerAbsent();
+
+  // enum violation
+  const r3 = await query.handler({ q: "x", status: "deleted" });
+  assert.match(String(r3), /INVALID_ARGS/);
+  const r3Text = String(r3);
+  assert.ok(r3Text.includes('must be one of') && r3Text.includes('active') && r3Text.includes('archived'), r3Text);
+  markerAbsent();
+
+  // minimum / maximum / integer
+  const r4 = await query.handler({ q: "x", limit: 0 });
+  assert.ok(String(r4).includes('\\"limit\\" must be >= 1'), String(r4));
+  markerAbsent();
+  const r5 = await query.handler({ q: "x", limit: 99 });
+  assert.ok(String(r5).includes('\\"limit\\" must be <= 15'), String(r5));
+  markerAbsent();
+  const r6 = await query.handler({ q: "x", limit: 1.5 });
+  assert.ok(String(r6).includes('\\"limit\\" must be of type \\"integer\\"'), String(r6));
+  markerAbsent();
+
+  // declared type mismatch
+  const r7 = await query.handler({ q: "x", flag: "yes" });
+  assert.ok(String(r7).includes('\\"flag\\" must be of type \\"boolean\\"'), String(r7));
+  markerAbsent();
+
+  // multiple problems in one bounded message
+  const r8 = await query.handler({ limit: 0, extra: 1 });
+  assert.ok(String(r8).includes('missing required parameter \\"q\\"'), String(r8));
+  assert.ok(String(r8).includes('unknown parameter(s) \\"extra\\"'), String(r8));
+  assert.ok(String(r8).includes('must be >= 1'), String(r8));
+  assert.ok(String(r8).length <= 700, "combined message stays bounded");
+  markerAbsent();
+
+  // positive control: valid args reach the upstream exactly once
+  const okResult = await query.handler({ q: "ok", limit: 5, status: "active", flag: true });
+  assert.match(String(okResult), /"echo"/);
+  assert.ok(fs.existsSync(marker), "valid args reach the upstream");
+  assert.equal(fs.readFileSync(marker, "utf8").split("\n").filter(Boolean).length, 1, "exactly one upstream call");
+
+  // upstream corrective extras are forwarded in the error message
+  const errSpec = specs.find(spec => spec.name === "alpha_err");
+  const r9 = await errSpec.handler({});
+  assert.match(String(r9), /bad params/);
+  assert.match(String(r9), /allowed_params/);
+  assert.match(String(r9), /legal_methods/);
+  assert.match(String(r9), /用 sreg_list 核对 id/);
+  assert.match(String(r9), /INVALID_PARAM/, "upstream code becomes error_type");
+
+  // oversized extras are hard-bounded
+  const bigSpec = specs.find(spec => spec.name === "alpha_bigerr");
+  const r10 = await bigSpec.handler({});
+  const r10Text = String(r10);
+  assert.match(r10Text, /extra fields truncated/);
+  assert.ok(Buffer.byteLength(r10Text, "utf8") < 1200, `oversized extras stay bounded (got ${Buffer.byteLength(r10Text, "utf8")}B)`);
+  assert.ok(!r10Text.includes("y".repeat(500)), "no raw blob leaks into the context");
+});
+
+test("loadExternalToolConfigSlots: constraint keywords (enum/min/max/additionalProperties) survive the loader", t => {
+  const workspace = mkWorkspace(t);
+  const userConfigPath = writeConfig(t, workspace, "user.json", {
+    version: 1,
+    services: [
+      {
+        name: "alpha",
+        command: process.execPath,
+        args: [],
+        tools: [
+          {
+            name: "alpha_query",
+            description: "d",
+            parameters: {
+              type: "object",
+              properties: {
+                limit: { type: "integer", minimum: 1, maximum: 15 },
+                status: { type: "string", enum: ["active", "archived"] },
+              },
+              required: ["status"],
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const loaded = loadExternalToolConfigSlots({
+    userConfigPath,
+    workspaceRoot: null,
+    builtinToolNames: BUILTIN_TOOL_NAMES,
+  });
+  assert.deepEqual(loaded.warnings, []);
+  const parameters = loaded.slots[0].tools[0].parameters;
+  assert.equal(parameters.additionalProperties, false);
+  assert.deepEqual(parameters.required, ["status"]);
+  assert.deepEqual(parameters.properties.limit.minimum, 1);
+  assert.deepEqual(parameters.properties.limit.maximum, 15);
+  assert.deepEqual(parameters.properties.status.enum, ["active", "archived"]);
+});

@@ -52,6 +52,113 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   return buffer.subarray(0, end).toString("utf8");
 }
 
+const INVALID_ARGS_MESSAGE_MAX_CHARS = 600;
+const UPSTREAM_ERROR_EXTRA_MAX_BYTES = 512;
+/** Budget for the extra-fields JSON itself; the rest goes to the truncation marker. */
+const UPSTREAM_ERROR_EXTRA_BUDGET_BYTES = 460;
+const UPSTREAM_ERROR_RESERVED_FIELDS = new Set(["code", "message"]);
+
+function schemaTypeMatches(defType: unknown, value: unknown): boolean {
+  const types = Array.isArray(defType) ? defType : [defType];
+  return types.some(t => {
+    switch (t) {
+      case "string":
+        return typeof value === "string";
+      case "number":
+        return typeof value === "number";
+      case "integer":
+        return typeof value === "number" && Number.isInteger(value);
+      case "boolean":
+        return typeof value === "boolean";
+      case "array":
+        return Array.isArray(value);
+      case "object":
+        return value !== null && typeof value === "object" && !Array.isArray(value);
+      case "null":
+        return value === null;
+      default:
+        return true; // complex/unknown declarations: leave the verdict to the host
+    }
+  });
+}
+
+/**
+ * Lightweight local JSON-Schema pre-check, run before any upstream HTTP/stdio
+ * traffic. Validates the visible arguments against the tool's declared
+ * parameters: required keys, additionalProperties:false unknown keys, enum
+ * membership, numeric minimum/maximum, and basic declared types. Returns a
+ * human-readable correction message, or null when the args satisfy the
+ * declaration (or declare nothing checkable).
+ */
+function validateHostToolArgs(
+  declaration: HostToolDeclaration,
+  visible: Record<string, unknown>,
+): string | null {
+  const schema = declaration.parameters;
+  const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const problems: string[] = [];
+  for (const key of Array.isArray(schema.required) ? schema.required : []) {
+    if (!(key in visible) || visible[key] === undefined) {
+      problems.push(`missing required parameter "${key}"`);
+    }
+  }
+  if (schema.additionalProperties === false) {
+    const unknownKeys = Object.keys(visible).filter(key => !(key in properties));
+    if (unknownKeys.length > 0) {
+      problems.push(
+        `unknown parameter(s) ${unknownKeys.map(k => `"${k}"`).join(", ")}; allowed: [${Object.keys(properties).map(k => `"${k}"`).join(", ")}]`,
+      );
+    }
+  }
+  for (const [key, def] of Object.entries(properties)) {
+    const value = visible[key];
+    if (value === undefined) continue;
+    const defRecord = (def ?? {}) as Record<string, unknown>;
+    if (defRecord.type !== undefined && !schemaTypeMatches(defRecord.type, value)) {
+      problems.push(`parameter "${key}" must be of type ${JSON.stringify(defRecord.type)}`);
+      continue; // a type-mismatched value cannot pass semantic checks either
+    }
+    if (Array.isArray(defRecord.enum) && !defRecord.enum.some(option => option === value)) {
+      problems.push(
+        `parameter "${key}" must be one of ${JSON.stringify(defRecord.enum).slice(0, 200)}`,
+      );
+    }
+    if (typeof value === "number") {
+      if (typeof defRecord.minimum === "number" && value < defRecord.minimum) {
+        problems.push(`parameter "${key}" must be >= ${defRecord.minimum}`);
+      }
+      if (typeof defRecord.maximum === "number" && value > defRecord.maximum) {
+        problems.push(`parameter "${key}" must be <= ${defRecord.maximum}`);
+      }
+    }
+  }
+  if (problems.length === 0) return null;
+  const message = `Invalid arguments: ${problems.join("; ")}. No upstream call was made; fix the arguments and retry.`;
+  return message.length > INVALID_ARGS_MESSAGE_MAX_CHARS
+    ? truncateUtf8Bytes(message, INVALID_ARGS_MESSAGE_MAX_CHARS)
+    : message;
+}
+
+/**
+ * Serialize upstream error-envelope extras (allowed_params, legal_methods,
+ * hint, ...) into a compact bounded JSON fragment so corrective hints reach
+ * the model. Reserved fields (code/message) are already surfaced separately;
+ * everything else is appended to the error message under a byte cap so a
+ * malformed oversized error cannot bloat the context.
+ */
+function upstreamErrorExtras(failure: Record<string, unknown>): string {
+  const extra: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(failure)) {
+    if (!UPSTREAM_ERROR_RESERVED_FIELDS.has(key)) extra[key] = value;
+  }
+  if (Object.keys(extra).length === 0) return "";
+  let text = JSON.stringify(extra);
+  if (Buffer.byteLength(text, "utf8") > UPSTREAM_ERROR_EXTRA_MAX_BYTES) {
+    text = `${truncateUtf8Bytes(text, UPSTREAM_ERROR_EXTRA_BUDGET_BYTES)}…[extra fields truncated]`;
+  }
+  return text;
+}
+
 export function updatePlan(plan: unknown, sessionBase: string | null): string {
   try {
     const normalized = normalizePlan(plan);
@@ -709,6 +816,12 @@ export class ExternalTool {
         for (const [k, v] of Object.entries(args)) {
           if (!k.startsWith("_")) visible[k] = v;
         }
+        // Local schema pre-check: reject fixable argument mistakes before any
+        // upstream HTTP/stdio traffic so the model can retry immediately.
+        const localProblem = validateHostToolArgs(declaration, visible);
+        if (localProblem) {
+          return toolError(declaration.name, localProblem, "INVALID_ARGS");
+        }
         try {
           const reply = await this.call(sessionId, declaration.name, visible, null, token);
           if (reply.ok) {
@@ -718,9 +831,12 @@ export class ExternalTool {
             reply.error && typeof reply.error === "object"
               ? (reply.error as Record<string, unknown>)
               : {};
+          const fallback = "The execution host refused this call.";
+          const extras = upstreamErrorExtras(failure);
+          const message = `${String(failure.message || fallback)}${extras ? ` | ${extras}` : ""}`;
           return toolError(
             declaration.name,
-            String(failure.message || "The execution host refused this call."),
+            message,
             String(failure.code || ""),
           );
         } catch (exc) {
