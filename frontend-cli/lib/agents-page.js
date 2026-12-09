@@ -10,6 +10,7 @@ import { openAgentChat, managerWorkspace, followConversation, returnTarget } fro
 import { createLeaveLatch, LEAVE_HINT } from "./interrupt-state.js";
 import { actionFor } from "./agents-keys.js";
 import { renameConversation } from "./agents-session.js";
+import { retryTransientRead, describeLoadError } from "./agents-lists.js";
 import { emptyAgentsSnapshot, runningCount, clean, sidebarRows, inboxRows, organizationRows, taskRows, memberSessionRows, managerRows, teamSessions, independentSessions, independentRows, folderRows, backgroundRows, workspaceKey, selectable } from "./agents-model.js";
 import { renderAgents } from "./agents-view.js";
 import { createActions } from "./agents-actions.js";
@@ -150,10 +151,14 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
     view.serviceLoading = false; view.serviceAt = Date.now();
     project();
   }
+  // List loads are idempotent reads; their only failure worth smoothing over
+  // is the transient in-flight rejection from a Runtime drop, retried once
+  // quietly. Writes and actions go through request() and are never retried.
+  const transientRead = load => retryTransientRead(load, { closed: () => closed, connected: () => view.connection === "connected" });
   async function loadIndependent() {
     view.independent = { ...view.independent, loading: true };
-    try { view.independent = { workspaces: (await client.request("listSessions", { independent: true })).workspaces, at: Date.now() }; }
-    catch (error) { view.independent = { workspaces: view.independent?.workspaces || [], at: Date.now() }; notify("Could not load independent conversations: " + error.message, "error"); }
+    try { view.independent = { workspaces: (await transientRead(() => client.request("listSessions", { independent: true }))).workspaces, at: Date.now() }; }
+    catch (error) { view.independent = { workspaces: view.independent?.workspaces || [], at: Date.now() }; notify(describeLoadError("Could not load independent conversations", error), "error"); }
     project();
     void loadFolderDefaults();
   }
@@ -164,16 +169,16 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
     const retained = more ? previous?.sessions || [] : [];
     view.folderHistory[key] = { ...previous, loading: true };
     try {
-      const { sessions = [] } = await client.request("listSessions", { independent: true, workspace, excludeSessionIds: retained.map(s => s.runtimeSessionId) });
+      const { sessions = [] } = await transientRead(() => client.request("listSessions", { independent: true, workspace, excludeSessionIds: retained.map(s => s.runtimeSessionId) }));
       view.folderHistory[key] = { sessions: [...retained, ...sessions], hasMore: sessions.length === 100, at: Date.now() };
     }
-    catch (error) { view.folderHistory[key] = { ...previous, loading: false, at: Date.now() }; notify("Could not load this folder's conversations: " + error.message, "error"); }
+    catch (error) { view.folderHistory[key] = { ...previous, loading: false, at: Date.now() }; notify(describeLoadError("Could not load this folder's conversations", error), "error"); }
     project();
   }
   async function loadHistory(teamId, key = view.history[teamId]?.key) {
     view.history[teamId] = { ...view.history[teamId], key, loading: true };
-    try { view.history[teamId] = { key, entries: (await client.request("listSessions", { teamId })).sessions }; }
-    catch (error) { view.history[teamId] = { key, entries: view.history[teamId]?.entries || [] }; notify("Could not load conversations: " + error.message, "error"); }
+    try { view.history[teamId] = { key, entries: (await transientRead(() => client.request("listSessions", { teamId }))).sessions }; }
+    catch (error) { view.history[teamId] = { key, entries: view.history[teamId]?.entries || [] }; notify(describeLoadError("Could not load conversations", error), "error"); }
     project();
   }
   // What new conversations start with in every folder the page shows; read
@@ -190,8 +195,8 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
   }
   async function loadManagerHistory() {
     view.managerHistory = { entries: view.managerHistory?.entries || [] };
-    try { view.managerHistory = { entries: (await client.request("listSessions", { manager: true })).sessions }; }
-    catch (error) { notify("Could not load Manager conversations: " + error.message, "error"); }
+    try { view.managerHistory = { entries: (await transientRead(() => client.request("listSessions", { manager: true }))).sessions }; }
+    catch (error) { notify(describeLoadError("Could not load Manager conversations", error), "error"); }
     project();
   }
 
