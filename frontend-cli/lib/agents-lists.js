@@ -13,14 +13,19 @@ export const TRANSIENT_READ_CODE = "EXECUTION_UNCONFIRMED";
 // every 250ms) and tries once more. Every other error, a closed page, or a
 // management connection that is itself down is returned to the caller as-is:
 // genuine outages must keep surfacing, and nothing here is ever retried
-// twice.
+// twice. The guards run again after the wait — a page closed or a
+// management connection lost while waiting gets the original drop back, not
+// a doomed second request.
 export async function retryTransientRead(load, { closed = () => false, connected = () => true, delayMs = 400 } = {}) {
+  let first;
   try {
     return await load();
   } catch (error) {
     if (error?.code !== TRANSIENT_READ_CODE || closed() || !connected()) throw error;
+    first = error;
   }
   await new Promise(resolve => setTimeout(resolve, delayMs));
+  if (closed() || !connected()) throw first;
   return await load();
 }
 
