@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { emptyAgentsSnapshot, organizationRows, teamSessions, taskRows, inboxRows, sidebarRows, memberSessionRows, relativeTime, teamStatus, independentSessions, independentRows, folderRows, backgroundRows, workspaceKey } from "../lib/agents-model.js";
+import { emptyAgentsSnapshot, organizationRows, teamSessions, taskRows, inboxRows, sidebarRows, memberSessionRows, relativeTime, teamStatus, independentSessions, independentRows, folderRows, backgroundRows, workspaceKey, moveTeamOrder } from "../lib/agents-model.js";
 
 const NOW = Date.parse("2026-10-06T12:00:00Z");
 function fixture() {
@@ -414,6 +414,26 @@ test("live active status is not overridden by stale Unconfirmed session status i
   const groups = [{ workspace: "/w/solo", agentId: "solo", name: "Solo", sessions: [{ runtimeSessionId: "r-ind", title: "Quick fix", updatedAt: "2026-10-06T11:50:00Z" }] }];
   const merged = independentSessions(snapshot, groups, "/rind/manager");
   assert.equal(merged.find(g => g.agentId === "solo").sessions.find(s => s.runtimeSessionId === "r-ind").status, "Working");
+});
+
+test("a locally saved team order leads the sidebar; unlisted teams follow in creation order", () => {
+  const snapshot = emptyAgentsSnapshot();
+  snapshot.teams.push({ id: "a", name: "A", createRoot: "/w" }, { id: "b", name: "B", createRoot: "/w" }, { id: "c", name: "C", createRoot: "/w" });
+  const ids = order => sidebarRows(snapshot, order).filter(r => r.kind === "team").map(r => r.id);
+  assert.deepEqual(ids(["c", "a"]), ["c", "a", "b"], "listed teams first in saved order, the rest keep creation order");
+  assert.deepEqual(ids([]), ["a", "b", "c"], "an empty order is the creation order");
+  assert.deepEqual(ids(undefined), ["a", "b", "c"], "no order at all is the creation order");
+  assert.deepEqual(ids(["b", "ghost", "b"]), ["b", "a", "c"], "stale and duplicate ids are ignored");
+});
+
+test("moving a team swaps it one slot; the ends refuse and moving prunes stale ids", () => {
+  const teams = ["a", "b", "c"].map(id => ({ id, name: id.toUpperCase(), createRoot: "/w" }));
+  assert.deepEqual(moveTeamOrder(teams, ["c", "a"], "c", 1), ["a", "c", "b"], "c at the top swaps below a");
+  assert.deepEqual(moveTeamOrder(teams, ["c", "a"], "b", -1), ["c", "b", "a"], "b at the bottom swaps above a");
+  assert.equal(moveTeamOrder(teams, ["c", "a"], "c", -1), null, "nothing above the top team");
+  assert.equal(moveTeamOrder(teams, ["c", "a"], "b", 1), null, "nothing below the bottom team");
+  assert.equal(moveTeamOrder(teams, ["c", "a"], "ghost", 1), null, "an unknown team moves nothing");
+  assert.deepEqual(moveTeamOrder(teams, ["ghost", "c"], "c", 1), ["a", "c", "b"], "the saved list is rewritten clean");
 });
 
 

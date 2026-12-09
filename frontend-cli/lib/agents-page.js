@@ -10,8 +10,9 @@ import { openAgentChat, managerWorkspace, followConversation, returnTarget } fro
 import { createLeaveLatch, LEAVE_HINT } from "./interrupt-state.js";
 import { actionFor } from "./agents-keys.js";
 import { renameConversation } from "./agents-session.js";
+import { loadCliState, saveCliState } from "./cli-state-store.js";
 import { retryTransientRead, describeLoadError } from "./agents-lists.js";
-import { emptyAgentsSnapshot, runningCount, clean, sidebarRows, inboxRows, organizationRows, taskRows, memberSessionRows, managerRows, teamSessions, independentSessions, independentRows, folderRows, backgroundRows, workspaceKey, selectable } from "./agents-model.js";
+import { emptyAgentsSnapshot, runningCount, clean, sidebarRows, inboxRows, organizationRows, taskRows, memberSessionRows, managerRows, teamSessions, independentSessions, independentRows, folderRows, backgroundRows, workspaceKey, selectable, moveTeamOrder } from "./agents-model.js";
 import { renderAgents } from "./agents-view.js";
 import { createActions } from "./agents-actions.js";
 
@@ -30,6 +31,9 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
     snapshot: emptyAgentsSnapshot(), connection: "connecting…", busy: false, busyLabel: "", notice: null, help: false,
     sidebar: [], navId: "inbox", focus: "sidebar", member: null, folder: null, page: { kind: "inbox" }, pageKey: "inbox", entries: [], selectedId: "",
     selections: {}, scroll: {}, tabs: {}, collapsed: {}, history: {}, managerHistory: null, independent: null, folderHistory: {}, folderDefaults: {}, managerPath: "", service: null, stopped: false,
+    // The locally saved team order (cli-state.json); read again on r so a
+    // second window's reordering shows up here too.
+    teamOrder: loadCliState().teamOrder || [],
     query: "", filter: "All", searching: false, searchEditor: createLineEditor(), dialog: null, detail: null, standalone, leaveArmed: false,
     // The conversation Esc goes back to: the one just left. `own` is this
     // window's own conversation, which is still loaded behind the page.
@@ -84,7 +88,7 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
   }
   function project() {
     if (closed || chatActive) return;
-    view.sidebar = sidebarRows(view.snapshot);
+    view.sidebar = sidebarRows(view.snapshot, view.teamOrder);
     if (!view.sidebar.some(row => row.id === view.navId)) { view.navId = "inbox"; view.member = null; view.focus = "sidebar"; }
     if (view.member && !view.snapshot.memberships.some(m => m.teamId === view.member.teamId && m.agentId === view.member.agentId)) view.member = null;
     view.page = derivePage();
@@ -404,7 +408,7 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
     project();
     return result;
   }
-  const ui = { view, request, choose, form, showReport, rename, deleteConversation, run: (action, label) => perform(action, null, label), restartService, launch, resolvePath: value => resolveInputPath(value), stopServices, leave, confirm, notify, showText, reopen, openTeam, openMember, setFilter,
+  const ui = { view, request, choose, form, showReport, rename, deleteConversation, run: (action, label) => perform(action, null, label), restartService, launch, resolvePath: value => resolveInputPath(value), stopServices, leave, confirm, notify, showText, reopen, openTeam, openMember, setFilter, moveTeam,
     join: row => open({ ...where(row), runtimeSessionId: row.sessionId }), startNew: target => open(where(target)) };
   const actions = createActions(ui);
   const currentRow = () => (view.focus === "sidebar" ? view.sidebar.find(r => r.id === view.navId) : view.entries.find(r => r.id === view.selectedId));
@@ -634,6 +638,7 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
   }
   function refresh() {
     // Not connected yet (or offline): connecting is the refresh; say how it went.
+    view.teamOrder = loadCliState().teamOrder || [];
     if (view.connection !== "connected") {
       void connect()?.then(() => { if (view.connection === "connected") notify("Up to date", "success"); });
       return;
@@ -645,6 +650,15 @@ export async function runAgentsPage({ launch, input = process.stdin, output = pr
     if (view.page.kind === "background") view.serviceAt = 0;
     // A refresh that changes nothing still says it happened.
     void perform(async () => { acceptSnapshot(await client.request("snapshot")); notify("Up to date", "success"); }, null, "Refreshing…");
+  }
+
+  // Sidebar team order (the space panel's Move up / Move down): swap one slot,
+  // save immediately, redraw. At either end there is nothing to swap with.
+  function moveTeam(teamId, delta) {
+    const next = moveTeamOrder(view.snapshot.teams, view.teamOrder, teamId, delta);
+    if (!next) { notify(delta < 0 ? "The team is already at the top." : "The team is already at the bottom.", "info"); return; }
+    view.teamOrder = next;
+    if (!saveCliState({ teamOrder: next })) notify("Could not save the team order.", "error");
   }
 
   tui.addChild({ render: width => renderAgents(view, width, tui.rows) });

@@ -338,15 +338,45 @@ export function inboxRows(snapshot) {
   return rows;
 }
 
-export function sidebarRows(snapshot) {
+// A locally saved team order (cli-state.json "teamOrder") is applied to the
+// sidebar: listed teams first, in the saved order, then never-listed teams in
+// their creation order. Stale ids (deleted teams) and duplicates are ignored,
+// so a hand-tuned order survives teams coming and going.
+export function orderedTeams(teams, order = []) {
+  const listed = [];
+  for (const id of Array.isArray(order) ? order : []) {
+    const team = teams.find(entry => entry.id === id);
+    if (team && !listed.includes(team)) listed.push(team);
+  }
+  return [...listed, ...teams.filter(team => !listed.includes(team))];
+}
+
+// Swaps a team one slot toward delta across the applied order and returns the
+// full saved list (pruning stale ids along the way), or null at either end
+// where there is nothing to swap with.
+export function moveTeamOrder(teams, order, teamId, delta) {
+  const sequence = orderedTeams(teams, order);
+  const at = sequence.findIndex(team => team.id === teamId);
+  const next = at + (delta < 0 ? -1 : 1);
+  if (at === -1 || next < 0 || next >= sequence.length) return null;
+  const swapped = [...sequence];
+  [swapped[at], swapped[next]] = [swapped[next], swapped[at]];
+  return swapped.map(team => team.id);
+}
+
+export function sidebarRows(snapshot, teamOrder) {
   const inbox = inboxItems(snapshot), attention = inbox.length;
+  // Teams lead in the locally saved order when there is one (see
+  // orderedTeams); without it, this is the creation order as always. Display
+  // only — nothing downstream depends on this order.
+  const teams = orderedTeams(snapshot.teams, teamOrder);
   return [
     { id: "inbox", kind: "inbox", title: "Inbox", badge: attention, status: attention ? "Needs input" : undefined },
     { id: "manager", kind: "manager", title: "Manager" },
     { id: "independent", kind: "independent", title: "Independent" },
     { id: "background", kind: "background", title: "Background", badge: runningCount(snapshot) },
     { id: "section:teams", kind: "section", title: "Teams", count: snapshot.teams.length },
-    ...snapshot.teams.map(team => ({ id: team.id, kind: "team", title: single(team.name), status: teamStatus(snapshot, team.id, inbox), teamId: team.id, summary: teamSummary(snapshot, team.id, inbox) })),
+    ...teams.map(team => ({ id: team.id, kind: "team", title: single(team.name), status: teamStatus(snapshot, team.id, inbox), teamId: team.id, summary: teamSummary(snapshot, team.id, inbox) })),
     { id: "new-team", kind: "new-team", title: "New team" },
   ];
 }

@@ -85,6 +85,8 @@ export function createReviewActions(ui, { agentName, display, teamOf, assignTask
     if (!team) return;
     ui.choose(single(team.name), [
       { label: "Open team", key: "enter", action: () => ui.openTeam(teamId) },
+      { label: "Move up", key: "u", description: "One slot toward the top of the sidebar", action: () => ui.moveTeam(teamId, -1) },
+      { label: "Move down", key: "d", description: "One slot toward the bottom of the sidebar", action: () => ui.moveTeam(teamId, 1) },
       { label: "Rename team", key: "e", action: () => renameTeam(teamId) },
       { label: "Assign task", key: "t", description: "Give the leader a tracked task", action: () => assignTask(teamId) },
       { label: "Delete team…", key: "x", danger: true, description: "Folders and history are kept", action: () => deleteTeam(teamId) },
