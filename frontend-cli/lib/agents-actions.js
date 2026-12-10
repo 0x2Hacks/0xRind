@@ -31,7 +31,10 @@ export function createActions(ui) {
   const { delivery } = review;
 
   function createTeam() {
-    ui.form("New team", [{ key: "name", label: "Team name", hint: "What the team works on, e.g. Product, Research or Finance." }], async values => {
+    ui.form("New team", [
+      { key: "name", label: "Team name", hint: "What the team works on, e.g. Product, Research or Finance." },
+      { key: "createRoot", label: "Workspace root", optional: true, hint: "An existing folder that receives this team's member workspaces, e.g. a project's agents/ directory. Leave empty only for a self-contained team — otherwise member folders land inside the management service's private state area." },
+    ], async values => {
       const team = await ui.request("createTeam", values);
       ui.openTeam(team.id, "org");
       ui.notify("Team " + single(team.name) + " created. Add its first member; they become the leader.", "success");

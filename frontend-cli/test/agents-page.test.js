@@ -198,6 +198,7 @@ test("a new team flows straight into adding its first member, who becomes the le
   const { key, paste, visible } = h;
   await visible("New team"); await visible("Create your first team");
   key("n"); await visible("Team name"); paste("Accounts"); key("\r");
+  await visible("Workspace root"); key("\r");
   await visible("Existing folder"); await visible("The first member becomes the team leader"); key("\r");
   await visible("Tab completes folder names"); paste(workspace); await visible("✓"); key("\r");
   await visible("Defaults to the folder name"); key("\r");
@@ -225,10 +226,11 @@ test("refreshing says so even when nothing changed, and a duplicate team name is
   const { key, paste, visible } = h;
   await visible("Create your first team");
   key("r"); await visible("Up to date");
-  key("n"); await visible("Team name"); paste("Notes"); key("\r"); await visible("Existing folder");
+  key("n"); await visible("Team name"); paste("Notes"); key("\r"); await visible("Workspace root"); key("\r"); await visible("Existing folder");
   // Esc and the next key sent together read as alt+key; let Esc land first.
   key("\x1b"); await h.settle();
   key("n"); await visible("Team name"); paste("notes"); key("\r");
+  await visible("Workspace root"); key("\r");
   await visible("already exists");
   assert.equal((await h.client.request("snapshot")).teams.length, 1);
 });

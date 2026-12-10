@@ -114,6 +114,7 @@ export function agentsSetupScene(phase) {
     scene.focus = "sidebar";
     if (phase === "new-team") scene.dialog = { title: "New team", fields: [
       { key: "name", label: "Team name", value: "product", hint: "What the team works on, e.g. Product, Research or Finance." },
+      { key: "createRoot", label: "Workspace root", optional: true, hint: "An existing folder that receives this team's member workspaces, e.g. a project's agents/ directory. Leave empty only for a self-contained team — otherwise member folders land inside the management service's private state area." },
     ] };
   } else if (phase.startsWith("first-member")) {
     scene.snapshot.agents = [];
