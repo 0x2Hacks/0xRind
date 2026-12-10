@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, rm, copyFile, readFile } from "node:fs/promises";
+import { mkdir, rm, copyFile, readFile, lstat } from "node:fs/promises";
 import path from "node:path";
 import { activeRun, awaitingDelegation, ManagementError, memberKey, requireValue, text, type State, type Agent, type Principal, type Session, type Run, type Task, type Delegation, type Report, type Adapter, type AdapterHandle, type Approval, type FolderDefaults } from "./model.js";
 import { canonicalDirectory, inside, privateDirectory, type Paths } from "./paths.js";
@@ -11,7 +11,7 @@ import { supervisor, manages, setSupervisor } from "./organization.js";
 import { dissolveTeam, dropSession, expireApprovals, pruneAgents, unbindSessions } from "./teams.js";
 import { MAX_DELEGATION_DEPTH, MEMBER_OPERATIONS, delegationDepth, directReports, memberInstructions, supervises } from "./tools.js";
 import { publishArtifact } from "./artifacts.js";
-import { newWorkspacePath, addWorktree, removeWorktree, copyPreview } from "./workspaces.js";
+import { newWorkspacePath, checkRef, addWorktree, removeWorktree, copyPreview } from "./workspaces.js";
 import { DELEGATE_NEXT, nameOf, taskDelegations, childDelegations, sessionDelegations, ownDelegations, returnDelegations, resumeWork, wakeDelegator, claimWaitResult, resolveDirectReport, cancelDelegationTree, cancelTaskDelegations, markDelivered } from "./delegation.js";
 
 type Params = Record<string, any>;
@@ -334,11 +334,26 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
       "Use exactly one form: {to, brief}, {new, brief}, {task, message, interrupt?}, {task, cancel: true}, {wait: true, task?, timeoutMs?} or {retire}."
       + (forms.length === 0 && p.brief !== undefined ? " Direct reports: " + JSON.stringify(directReports(state, teamId, me)) : ""));
     if (p.task !== undefined) return followUp(state, actor, text(p.task, "Task"), p, prefetched);
-    if (p.retire !== undefined) return retire(state, teamId, me, text(p.retire, "retire", 200));
+    if (p.retire !== undefined) {
+      const target = text(p.retire, "retire", 200);
+      const agentId = state.agents[target] ? target : resolveDirectReport(state, teamId, me, target) || target;
+      const card = gate(state, actor, "retireMember", teamId, "Retire member " + nameOf(state, agentId) + " from " + state.teams[teamId].name, { sessionId: session.id, me, teamId, agentId });
+      return { approval: card, pending: true, next: MEMBER_GATE_NEXT };
+    }
     requireValue(delegationDepth(state, session) < MAX_DELEGATION_DEPTH, "DELEGATION_DEPTH_EXCEEDED", "Maximum delegation depth (" + MAX_DELEGATION_DEPTH + ") reached; complete this work directly.");
     const brief = text(p.brief, "Brief");
     let to: string;
-    if (p.new !== undefined) to = (await addReport(state, actor, teamId, me, p.new)).id;
+    if (p.new !== undefined) {
+      requireValue(supervises(state, teamId, me), "FORBIDDEN", "Only the team leader or a member with direct reports adds members.");
+      const target = await newWorkspacePath(state.teams[teamId].createRoot, p.new.name);
+      const worktreeOf = p.new.branch === undefined ? undefined : p.new.repository ? await canonicalDirectory(text(p.new.repository, "Repository")) : state.agents[me].canonicalWorkspace;
+      if (worktreeOf) {
+        requireValue(Object.values(state.memberships).some(m => m.teamId === teamId && state.agents[m.agentId].canonicalWorkspace === worktreeOf), "FORBIDDEN", "Branch a repository registered in this team.");
+        await checkRef(worktreeOf, p.new.branch, p.new.base);
+      }
+      const card = gate(state, actor, "addMember", teamId, "Add member " + text(p.new.name, "Workspace name", 120) + " to " + state.teams[teamId].name, { sessionId: session.id, me, teamId, spec: p.new, brief, target });
+      return { approval: card, pending: true, next: MEMBER_GATE_NEXT };
+    }
     else {
       const resolved = resolveDirectReport(state, teamId, me, text(p.to, "to", 200));
       requireValue(resolved, "NOT_DIRECT_REPORT", "Delegate only to your direct reports: " + JSON.stringify(directReports(state, teamId, me)));
@@ -475,6 +490,12 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
     state.approvals[id] = { ...request, id, requestedBy: author(state, actor), createdAt: new Date().toISOString() };
     return { approval: state.approvals[id] };
   }
+  function gate(state: State, actor: Principal, kind: Approval["kind"], teamId: string, title: string, params: Record<string, unknown>) {
+    const id = randomUUID();
+    state.approvals[id] = { kind, teamId, title, params, id, requestedBy: author(state, actor), createdAt: new Date().toISOString() };
+    return state.approvals[id];
+  }
+  const MEMBER_GATE_NEXT = "Waiting for the user's approval in their Inbox: nothing is created or removed until they decide. End your turn; afterwards check snapshot.approvals — the roster change tells you the outcome.";
   function busyRun(state: State, workspace: string) {
     return Object.values(state.runs).find(r => activeRun(r) && state.agents[state.sessions[r.sessionId]?.agentId]?.canonicalWorkspace === workspace);
   }
@@ -934,6 +955,22 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
           return { declined: true };
         }
         if (approval.kind === "deleteTeam") return state.teams[approval.teamId] ? deleteTeam(state, approval.teamId) : { expired: true };
+        if (approval.kind === "addMember") {
+          const p = approval.params as { sessionId: string; me: string; teamId: string; spec: Params; brief: string; target: string };
+          if (!state.memberships[memberKey(p.teamId, p.me)]) return { expired: true };
+          try { await lstat(p.target); return { expired: true }; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          try {
+            const agent = await addReport(state, { kind: "agent", sessionId: p.sessionId }, p.teamId, p.me, p.spec);
+            const delegation = newDelegation(state, state.sessions[p.sessionId], p.teamId, agent.id, p.brief);
+            return { taskId: delegation.id, agentId: agent.id, assignee: nameOf(state, agent.id), status: "queued", workspace: agent.canonicalWorkspace, next: DELEGATE_NEXT };
+          }
+          catch (error) { if (["FORBIDDEN", "INVALID_REF"].includes((error as ManagementError).code)) return { expired: true }; throw error; }
+        }
+        if (approval.kind === "retireMember") {
+          const p = approval.params as { me: string; teamId: string; agentId: string };
+          try { return await retire(state, p.teamId, p.me, p.agentId); }
+          catch (error) { if (["FORBIDDEN", "MEMBER_BUSY", "HAS_REPORTS"].includes((error as ManagementError).code)) return { expired: true }; throw error; }
+        }
         const run = state.runs[approval.runId!];
         if ((!run?.taskId && !run?.delegationId) || !live.has(run.id) || !activeRun(run)) return { expired: true };
         if (run.taskId && state.tasks[run.taskId]) return stopRun(state, "user", run, state.tasks[run.taskId]);

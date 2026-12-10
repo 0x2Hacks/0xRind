@@ -115,17 +115,30 @@ export function createReviewActions(ui, { agentName, display, teamOf, assignTask
     const request = snap().approvals?.find(item => item.id === approvalId);
     if (!request) return;
     const team = single(teamOf(request.teamId)?.name || "the team");
+    const p = request.params || {};
+    const agent = snap().agents.find(a => a.id === p.agentId) || {};
     const description = request.kind === "deleteTeam"
       ? ["The Manager asks to delete " + team + ".", "Tasks are removed and members released. Folders and conversation history are never touched."]
-      : ["The Manager asks to stop running work in " + team + ":", single(request.title.replace(/^Stop /, "")), "The task is cancelled; its conversation is kept."];
+      : request.kind === "cancelRun"
+        ? ["The Manager asks to stop running work in " + team + ":", single(request.title.replace(/^Stop /, "")), "The task is cancelled; its conversation is kept."]
+        : request.kind === "addMember"
+          ? ["A member asks to add a direct report to " + team + ":",
+             "Folder: " + single(p.target) + (p.spec?.branch ? " — worktree of " + single(p.spec.repository || "their repository") + ", branch " + p.spec.branch : " — new empty folder"),
+             "Goal: " + single(p.brief || "not stated"),
+             "Nothing is created and no work starts until you approve."]
+          : ["A member asks to retire a direct report from " + team + ":",
+             "Workspace: " + single(agent.canonicalWorkspace || "?"),
+             agent.worktreeOf ? "The worktree is removed; its branch is kept." : "Its folder stays on disk."];
+    const confirm = request.kind === "deleteTeam" ? "Delete team" : request.kind === "cancelRun" ? "Stop the task" : request.kind === "addMember" ? "Add member" : "Retire member";
+    const memberGate = request.kind === "addMember" || request.kind === "retireMember";
     const resolve = approve => async () => {
       const result = await ui.request("resolveApproval", { approvalId, approve });
       ui.notify(result.expired ? "That request no longer applies." : approve ? "Approved." : request.taskId ? "Declined. The task notes tell the Manager." : "Declined.", result.expired ? "info" : "success");
     };
     ui.choose(single(request.title) + "?", [
       { label: "Decline", key: "n", description: "Nothing changes", action: resolve(false) },
-      { label: request.kind === "deleteTeam" ? "Delete team" : "Stop the task", key: "y", danger: true, action: resolve(true) },
-    ], { description, danger: true });
+      { label: confirm, key: "y", danger: !memberGate, action: resolve(true) },
+    ], memberGate ? { description } : { description, danger: true });
   }
 
   return { delivery, teamActions, renameTeam, deleteTeam, approval };

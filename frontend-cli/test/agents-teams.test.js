@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, utimes, writeFile } from "node:fs/promises";
+import { mkdir, stat, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,6 +58,34 @@ test("the Manager's request to delete a team waits in the Inbox until the user d
   key("\r"); await visible("The Manager asks to delete Research.");
   key("n"); await visible("Declined.");
   assert.equal((await h.client.request("snapshot")).teams.length, 1);
+});
+
+test("a lead's request for a new direct report waits in the Inbox as a card naming the folder and goal; declining builds nothing", { timeout: 40000 }, async t => {
+  const h = await harness({ prefix: "rind-agents-member-gate-" });
+  const team = await h.client.request("createTeam", { name: "Research" });
+  const lead = await h.client.request("createWorkspace", { teamId: team.id, name: "Lead" });
+  await h.client.request("setLeader", { teamId: team.id, agentId: lead.id });
+  const session = await h.client.request("attachSession", { teamId: team.id, agentId: lead.id, runtimeSessionId: "lead-chat" });
+  const tools = await h.client.request("sessionTools", { sessionId: session.id });
+  const asLead = await connectClient({ endpoint: tools.env.RIND_MANAGEMENT_ENDPOINT, token: tools.env.RIND_MANAGEMENT_TOKEN, runtimeSessionId: "lead-chat" });
+  t.after(() => asLead.close());
+  openPage(t, h);
+  const { key, visible } = h;
+
+  await visible("Nothing needs you right now");
+  // The lead asks for a new direct report; asking only creates a card.
+  const asked = await asLead.request("delegate", { new: { name: "scout" }, brief: "Scout the archives" });
+  assert.equal(asked.approval.kind, "addMember");
+  await visible("Approve: Add member scout to Research");
+  key("\r"); await visible("enter decide");
+  key("\r"); await visible("A member asks to add a direct report to Research:");
+  await visible("Goal: Scout the archives");
+  await visible("Nothing is created");
+  key("n"); await visible("Declined.");
+  const snap = await h.client.request("snapshot");
+  assert.equal(snap.memberships.length, 1, "only the lead remains");
+  assert.equal(snap.approvals.length, 0);
+  await assert.rejects(stat(path.join(snap.teams[0].createRoot, "scout")), { code: "ENOENT" });
 });
 
 test("CLI team organization view loads and refreshes multi-member conversations without lock errors during active session_index.json contention and stale locks", { timeout: 60000 }, async t => {

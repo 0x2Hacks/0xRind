@@ -73,3 +73,9 @@ export async function eventually(check) {
   for (let i = 0; i < 100; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 10)); }
   assert.ok(check(), "state did not converge");
 }
+// Push a member gate through: the user approves the pending card.
+export async function approve(f, asked) {
+  const done = await f.call("resolveApproval", { approvalId: asked.approval.id, approve: true });
+  assert.ok(!done.expired, "the approved request still applies");
+  return done;
+}

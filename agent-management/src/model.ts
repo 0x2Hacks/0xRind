@@ -27,7 +27,7 @@ export interface Delegation {
 // Destructive requests from the Manager wait in the user's Inbox.
 // What the Manager changed on its own (a member's model), shown in the user's Inbox until dismissed.
 export interface Notice { id: string; teamId: string; agentId: string; title: string; createdAt: string }
-export interface Approval { id: string; kind: "deleteTeam" | "cancelRun"; teamId: string; runId?: string; taskId?: string; title: string; requestedBy: string; createdAt: string }
+export interface Approval { id: string; kind: "deleteTeam" | "cancelRun" | "addMember" | "retireMember"; teamId: string; runId?: string; taskId?: string; title: string; requestedBy: string; createdAt: string; params?: Record<string, unknown> }
 // released: the session's team or membership ended while a window showed it; it is dropped on detach.
 export interface Session { id: string; agentId: string; teamId?: string; runtimeSessionId: string; origin: "managed" | "direct"; delegationId?: string; shared?: boolean; released?: boolean }
 export interface Run {

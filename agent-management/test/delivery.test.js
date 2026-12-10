@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fixture, eventually } from "./fixture.js";
+import { fixture, eventually, approve } from "./fixture.js";
 
 // A conversation delegates; its results come back as one delivery once all of its work has settled.
 async function leaderConversation(f, runtimeSessionId = "leader-chat") {
@@ -248,8 +248,10 @@ test("concurrent single-turn delegate calls start existing and newly registered 
     f.call("delegate", { new: { name: "qa", responsibility: "Verification" }, brief: "Prepare test plan" }, actor),
   ]);
   assert.match(first.next, /Dispatch any other independent delegations/);
-  assert.ok(second.agentId && second.workspace);
-  await eventually(() => f.store.state.delegations[first.taskId]?.status === "running" && f.store.state.delegations[second.taskId]?.status === "running");
+  assert.ok(second.approval, "the new member waits for the user's approval");
+  const done = await approve(f, second);
+  assert.ok(done.agentId && done.workspace);
+  await eventually(() => f.store.state.delegations[first.taskId]?.status === "running" && f.store.state.delegations[done.taskId]?.status === "running");
 
   // Leader checks once with wait, times out, and ends its turn instead of polling in a loop.
   const timedOut = await f.call("delegate", { wait: true, timeoutMs: 1000 }, actor);
@@ -258,7 +260,7 @@ test("concurrent single-turn delegate calls start existing and newly registered 
   await f.call("hostTurnEnd", { sessionId: session.id, runtimeSessionId: "leader-chat", outcome: "turn_completed" });
 
   await finishDelegation(f, first.taskId, "UI component ready");
-  await finishDelegation(f, second.taskId, "Test plan ready");
+  await finishDelegation(f, done.taskId, "Test plan ready");
   await eventually(() => f.delivered.length === 1);
   assert.match(f.delivered[0].text, /ui · task .* · delivered: UI component ready/);
   assert.match(f.delivered[0].text, /qa · task .* · delivered: Test plan ready/);

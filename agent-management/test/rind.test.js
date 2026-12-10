@@ -228,7 +228,7 @@ test("a leader conversation delegates work and the delivery returns as its own t
           if (!/Your direct reports: Builder \([^)]+, workspace [^\n)]+Builder\)/i.test(systemText)) trouble.push("delivery turn missing updated direct reports roster: " + systemText);
           delta = { content: "Delivery received." };
         } else if (toolMessage) {
-          if (!/Your direct reports: Builder \([^)]+, workspace [^\n)]+Builder\)/i.test(systemText)) trouble.push("post-delegate step missing live direct reports roster: " + systemText);
+          if (!systemText.includes("Your direct reports: none.")) trouble.push("the pending approval should still show no direct reports: " + systemText);
           delegateResult = toolMessage.content;
           delta = { content: "Delegating." };
         } else {
@@ -268,10 +268,15 @@ test("a leader conversation delegates work and the delivery returns as its own t
   await window.request("session/prompt", { session_id: info.session_id, input: "Delegate the fixture work." });
   const delegated = JSON.parse(delegateResult);
   assert.equal(delegated.tool, "delegate");
-  assert.equal(delegated.data.assignee, "Builder");
-  assert.match(delegated.data.workspace, /Builder$/i);
-  assert.ok(delegated.data.taskId, "the delegate result names its task");
+  assert.equal(delegated.data.approval.kind, "addMember", "the new member waits for the user's approval");
+  assert.match(delegated.data.approval.title, /Builder/);
   assert.deepEqual(trouble, []);
+
+  // The user approves from the Inbox; only then does the member, folder and its work exist.
+  const approved = await user.request("resolveApproval", { approvalId: delegated.data.approval.id, approve: true });
+  assert.equal(approved.assignee, "Builder");
+  assert.match(approved.workspace, /Builder$/i);
+  assert.ok(approved.taskId, "the approved brief starts its task");
 
   // The member's delivery comes back as a turn of this same conversation.
   let started;

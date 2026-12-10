@@ -45,7 +45,8 @@ export function expireApprovals(state: State) {
   for (const approval of Object.values(state.approvals)) {
     const team = state.teams[approval.teamId];
     const run = approval.runId ? state.runs[approval.runId] : undefined;
-    if (!team || (approval.kind === "cancelRun" && !(run && activeRun(run)))) delete state.approvals[approval.id];
+    const requester = approval.params?.sessionId ? state.sessions[approval.params.sessionId as string] : undefined;
+    if (!team || (approval.kind === "cancelRun" && !(run && activeRun(run))) || (approval.params?.sessionId && !requester)) delete state.approvals[approval.id];
   }
   for (const notice of Object.values(state.notices)) {
     if (!state.teams[notice.teamId] || !state.memberships[memberKey(notice.teamId, notice.agentId)]) delete state.notices[notice.id];

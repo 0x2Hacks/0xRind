@@ -21,12 +21,17 @@ export async function newWorkspacePath(createRoot: string, name: unknown) {
   return target;
 }
 
-export async function addWorktree(repository: string, target: string, branchName: unknown, baseRef: unknown) {
+export async function checkRef(repository: string, branchName: unknown, baseName: unknown) {
   const branch = text(branchName, "Branch", 200);
-  const base = text(baseRef || "HEAD", "Base reference", 200);
+  const base = text(baseName || "HEAD", "Base reference", 200);
   requireValue(!base.startsWith("-") && !branch.startsWith("-"), "INVALID_REF", "Git references cannot start with '-'.");
   await git(["check-ref-format", "--branch", branch], repository);
   await git(["rev-parse", "--verify", base + "^{commit}"], repository);
+  return { branch, base };
+}
+
+export async function addWorktree(repository: string, target: string, branchName: unknown, baseRef: unknown) {
+  const { branch, base } = await checkRef(repository, branchName, baseRef);
   await git(["worktree", "add", "-b", branch, target, base], repository);
 }
 
