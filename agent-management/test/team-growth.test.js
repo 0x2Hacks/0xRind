@@ -63,8 +63,9 @@ test("a member is retired once its work is finished and its worktree is clean; t
   const repo = await repository(f);
   const leader = await conversation(f);
   const added = await approve(f, await f.call("delegate", { new: { name: "feature-b", branch: "feature/b" }, brief: "Build B" }, leader));
-  const busy = await f.call("delegate", { retire: added.agentId }, leader);
-  assert.deepEqual(await f.call("resolveApproval", { approvalId: busy.approval.id, approve: true }), { expired: true }, "a busy member's retirement no longer applies");
+  // A busy member's retirement is refused outright: no card ever reaches the Inbox.
+  await assert.rejects(f.call("delegate", { retire: added.agentId }, leader), { code: "MEMBER_BUSY" });
+  assert.equal(Object.values(f.store.state.approvals).length, 0, "a busy member gets no retirement card");
   await eventually(() => f.starts.length === 1);
   await writeFile(path.join(added.workspace, "README.md"), "changed\n");
   f.starts[0].finish({ content: "B built" });
@@ -73,9 +74,10 @@ test("a member is retired once its work is finished and its worktree is clean; t
   const asked = await f.call("delegate", { retire: added.agentId }, leader);
   await assert.rejects(f.call("resolveApproval", { approvalId: asked.approval.id, approve: true }), { code: "WORKTREE_DIRTY" });
   await commit(added.workspace, "feature b");
+  // Only a direct report it added is even requestable; nothing new reaches the Inbox.
   const other = await f.member("other");
-  const stray = await f.call("delegate", { retire: other.id }, leader);
-  assert.deepEqual(await f.call("resolveApproval", { approvalId: stray.approval.id, approve: true }), { expired: true }, "only members it added");
+  await assert.rejects(f.call("delegate", { retire: other.id }, leader), { code: "FORBIDDEN" }, "only members it added");
+  assert.equal(Object.values(f.store.state.approvals).length, 1, "the pending dirty-worktree card is untouched");
   assert.deepEqual(await approve(f, asked), { retired: added.agentId, kept: "its branch" });
   await assert.rejects(stat(added.workspace), { code: "ENOENT" });
   assert.match((await git("git", ["branch", "--list", "feature/b"], { cwd: repo })).stdout, /feature\/b/);

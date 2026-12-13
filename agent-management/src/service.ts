@@ -227,21 +227,40 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
     return task;
   }
   // Internal work delegated by a team member to a direct report.
-  function newDelegation(state: State, session: Session, teamId: string, assigneeAgentId: string, brief: string) {
+  type Ancestry = { taskId?: string; parentDelegationId?: string; originSessionId?: string };
+  // Where a conversation's current run sits in the work tree: the task it serves,
+  // the delegation it extends, and where that chain started.
+  function delegationAncestry(state: State, session: Session): Ancestry {
+    const run = Object.values(state.runs).find(r => activeRun(r) && r.sessionId === session.id);
+    const parent = run?.delegationId ? state.delegations[run.delegationId] : undefined;
+    const taskId = parent ? parent.taskId : run?.taskId;
+    const parentDelegationId = parent?.id;
+    const originSessionId = parent ? parent.originSessionId : !taskId ? session.id : undefined;
+    return { ...(taskId ? { taskId } : {}), ...(parentDelegationId ? { parentDelegationId } : {}), ...(originSessionId ? { originSessionId } : {}) };
+  }
+  // A snapshot replayed after an approval keeps only links to work that is still
+  // open, so a task cancelled or finished while the card waited takes nothing
+  // with it and the new delegation never hangs off a dead task.
+  function liveAncestry(state: State, ancestry: Ancestry, sessionId: string): Ancestry {
+    const task = ancestry.taskId ? state.tasks[ancestry.taskId] : undefined;
+    const taskId = task && !["done", "cancelled"].includes(task.status) ? ancestry.taskId : undefined;
+    const parent = ancestry.parentDelegationId ? state.delegations[ancestry.parentDelegationId] : undefined;
+    const parentDelegationId = parent && (taskId ? parent.taskId === taskId : !parent.taskId) && !["done", "failed", "cancelled"].includes(parent.status) ? parent.id : undefined;
+    const originSessionId = parentDelegationId || taskId ? ancestry.originSessionId : sessionId;
+    return { ...(taskId ? { taskId } : {}), ...(parentDelegationId ? { parentDelegationId } : {}), ...(originSessionId ? { originSessionId } : {}) };
+  }
+  function newDelegation(state: State, session: Session, teamId: string, assigneeAgentId: string, brief: string, ancestry?: Ancestry) {
     const team = state.teams[teamId];
     requireValue(team?.leaderAgentId, "LEADER_REQUIRED", "Choose a team leader before assigning work.");
     requireMember(state, teamId, assigneeAgentId);
 
-    const run = Object.values(state.runs).find(r => activeRun(r) && r.sessionId === session.id);
-
-    const parent = run?.delegationId ? state.delegations[run.delegationId] : undefined;
-    const taskId = parent ? parent.taskId : run?.taskId;
-    const originSessionId = parent ? parent.originSessionId : !taskId ? session.id : undefined;
+    const inherited = ancestry === undefined ? delegationAncestry(state, session) : liveAncestry(state, ancestry, session.id);
+    const { taskId, parentDelegationId, originSessionId } = inherited;
     const id = randomUUID();
     const delegation: Delegation = {
       id, teamId, fromAgentId: session.agentId, assigneeAgentId, brief, status: "queued", dispatch: true,
       ...(taskId ? { taskId } : {}),
-      ...(parent ? { parentDelegationId: parent.id } : {}),
+      ...(parentDelegationId ? { parentDelegationId } : {}),
       ...(originSessionId ? { originSessionId } : {}),
     };
     state.delegations[id] = delegation;
@@ -337,6 +356,7 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
     if (p.retire !== undefined) {
       const target = text(p.retire, "retire", 200);
       const agentId = state.agents[target] ? target : resolveDirectReport(state, teamId, me, target) || target;
+      requireRetirable(state, teamId, me, agentId);
       const card = gate(state, actor, "retireMember", teamId, "Retire member " + nameOf(state, agentId) + " from " + state.teams[teamId].name, { sessionId: session.id, me, teamId, agentId });
       return { approval: card, pending: true, next: MEMBER_GATE_NEXT };
     }
@@ -351,7 +371,7 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
         requireValue(Object.values(state.memberships).some(m => m.teamId === teamId && state.agents[m.agentId].canonicalWorkspace === worktreeOf), "FORBIDDEN", "Branch a repository registered in this team.");
         await checkRef(worktreeOf, p.new.branch, p.new.base);
       }
-      const card = gate(state, actor, "addMember", teamId, "Add member " + text(p.new.name, "Workspace name", 120) + " to " + state.teams[teamId].name, { sessionId: session.id, me, teamId, spec: p.new, brief, target });
+      const card = gate(state, actor, "addMember", teamId, "Add member " + text(p.new.name, "Workspace name", 120) + " to " + state.teams[teamId].name, { sessionId: session.id, me, teamId, spec: p.new, brief, target, ancestry: delegationAncestry(state, session) });
       return { approval: card, pending: true, next: MEMBER_GATE_NEXT };
     }
     else {
@@ -394,14 +414,21 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
     const model = resolved && resolved.model_source !== "settings", effort = resolved && resolved.effort_source !== "settings";
     if (model || effort) await folderDefaults("set", { workspace_root: to, provider_id: model ? resolved.provider : "", model_id: model ? resolved.model : "", reasoning_effort: effort ? resolved.reasoning_effort : "" });
   }
-  async function retire(state: State, teamId: string, me: string, target: string) {
-    const agentId = state.agents[target] ? target : resolveDirectReport(state, teamId, me, target) || target;
+  // Everything that must hold before a member can be removed; checked when the
+  // card is raised and again when it is approved, so a card never promises what
+  // retiring could not deliver.
+  function requireRetirable(state: State, teamId: string, me: string, agentId: string) {
     const agent = state.agents[agentId];
     requireValue(agent?.addedBy === me && state.memberships[memberKey(teamId, agentId)], "FORBIDDEN", "Retire only a direct report you added.");
     const busy = Object.values(state.tasks).some(t => t.teamId === teamId && t.assigneeAgentId === agentId && !["done", "cancelled"].includes(t.status))
       || Object.values(state.delegations).some(d => d.teamId === teamId && d.assigneeAgentId === agentId && awaitingDelegation(d));
     requireValue(!busy, "MEMBER_BUSY", "This member still has open work. Cancel it or let it finish first.");
     requireRemovable(state, teamId, agentId);
+  }
+  async function retire(state: State, teamId: string, me: string, target: string) {
+    const agentId = state.agents[target] ? target : resolveDirectReport(state, teamId, me, target) || target;
+    requireRetirable(state, teamId, me, agentId);
+    const agent = state.agents[agentId];
     if (agent.worktreeOf) await removeWorktree(agent.worktreeOf, agent.canonicalWorkspace);
     dropMember(state, teamId, agentId);
     return agent.worktreeOf ? { retired: agentId, kept: "its branch" } : { retired: agentId, kept: agent.canonicalWorkspace };
@@ -490,12 +517,16 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
     state.approvals[id] = { ...request, id, requestedBy: author(state, actor), createdAt: new Date().toISOString() };
     return { approval: state.approvals[id] };
   }
+  // One pending member gate per target; asking again returns the same card.
   function gate(state: State, actor: Principal, kind: Approval["kind"], teamId: string, title: string, params: Record<string, unknown>) {
+    const pending = Object.values(state.approvals).find(a => a.kind === kind && a.teamId === teamId
+      && (kind === "addMember" ? a.params?.target === params.target : a.params?.agentId === params.agentId));
+    if (pending) return pending;
     const id = randomUUID();
     state.approvals[id] = { kind, teamId, title, params, id, requestedBy: author(state, actor), createdAt: new Date().toISOString() };
     return state.approvals[id];
   }
-  const MEMBER_GATE_NEXT = "Waiting for the user's approval in their Inbox: nothing is created or removed until they decide. End your turn; afterwards check snapshot.approvals — the roster change tells you the outcome.";
+  const MEMBER_GATE_NEXT = "Waiting for the user's approval in their Inbox: nothing is created or removed until they decide. End your turn; when they decide, an approval carries the request out on its own and the outcome shows up in your next turn, and a decline changes nothing.";
   function busyRun(state: State, workspace: string) {
     return Object.values(state.runs).find(r => activeRun(r) && state.agents[state.sessions[r.sessionId]?.agentId]?.canonicalWorkspace === workspace);
   }
@@ -951,17 +982,20 @@ export function createService({ store, paths, adapter, toolConfig, folderDefault
         requireValue(approval, "NOT_FOUND", "This request was already handled.");
         delete state.approvals[approval.id];
         if (p.approve !== true) {
-          if (approval.taskId && state.tasks[approval.taskId]) note(state, approval.taskId, "user", "Declined: " + approval.title);
+          const card = approval.params as { ancestry?: Ancestry } | undefined;
+          const declinedTaskId = approval.taskId ?? card?.ancestry?.taskId;
+          const declinedTask = declinedTaskId ? state.tasks[declinedTaskId] : undefined;
+          if (declinedTask && !["done", "cancelled"].includes(declinedTask.status)) note(state, declinedTask.id, "user", "Declined: " + approval.title);
           return { declined: true };
         }
         if (approval.kind === "deleteTeam") return state.teams[approval.teamId] ? deleteTeam(state, approval.teamId) : { expired: true };
         if (approval.kind === "addMember") {
-          const p = approval.params as { sessionId: string; me: string; teamId: string; spec: Params; brief: string; target: string };
+          const p = approval.params as { sessionId: string; me: string; teamId: string; spec: Params; brief: string; target: string; ancestry?: Ancestry };
           if (!state.memberships[memberKey(p.teamId, p.me)]) return { expired: true };
           try { await lstat(p.target); return { expired: true }; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
           try {
             const agent = await addReport(state, { kind: "agent", sessionId: p.sessionId }, p.teamId, p.me, p.spec);
-            const delegation = newDelegation(state, state.sessions[p.sessionId], p.teamId, agent.id, p.brief);
+            const delegation = newDelegation(state, state.sessions[p.sessionId], p.teamId, agent.id, p.brief, p.ancestry);
             return { taskId: delegation.id, agentId: agent.id, assignee: nameOf(state, agent.id), status: "queued", workspace: agent.canonicalWorkspace, next: DELEGATE_NEXT };
           }
           catch (error) { if (["FORBIDDEN", "INVALID_REF"].includes((error as ManagementError).code)) return { expired: true }; throw error; }

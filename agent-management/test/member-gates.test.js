@@ -141,3 +141,106 @@ test("a broken git ref fails the request instead of becoming a dead card", async
   const done = await approve(f, await f.call("delegate", { new: { name: "wt", branch: "feature/wt" }, brief: "W" }, leader));
   assert.match(done.workspace, /wt$/);
 });
+
+// The run the ancestry derivation would consult is gone once the asking turn
+// ends, so a task-rooted request replays the card's snapshot instead.
+const runOf = (f, sessionId) => Object.values(f.store.state.runs).find(r => r.sessionId === sessionId);
+const settled = run => run && !["starting", "running", "unknown"].includes(run.status);
+
+test("an approved report request keeps the delegation inside the requesting task's work tree", async t => {
+  const f = await fixture(t);
+  const task = await f.call("assignTask", { teamId: f.team.id, assigneeAgentId: f.leader.id, brief: "Ship the survey" });
+  await eventually(() => f.starts.length === 1);
+  const leader = f.runner(f.starts[0]);
+  const asked = await f.call("delegate", { new: { name: "scout" }, brief: "Scout the market" }, leader);
+  assert.equal(asked.approval.params.ancestry.taskId, task.id, "the card snapshots where the request came from");
+  assert.ok(!asked.next.includes("snapshot.approvals"), "the member is not sent to a tool it does not have");
+  f.starts[0].finish({ content: "" });
+  await eventually(() => settled(runOf(f, leader.sessionId)), "the asking turn ends before the user decides");
+  const done = await approve(f, asked);
+  const d = f.store.state.delegations[done.taskId];
+  assert.equal(d.taskId, task.id, "the approved brief joins the requesting task instead of orphaning");
+  assert.equal(d.parentDelegationId, undefined);
+  assert.equal(d.dispatch, true);
+  await eventually(() => f.starts.some(s => s.input.task.id === done.taskId));
+});
+
+test("a request from inside delegated work replays its parent chain after approval", async t => {
+  const f = await fixture(t);
+  const aide = await f.member("aide");
+  await f.call("setSupervisor", { teamId: f.team.id, agentId: aide.id, reportsToAgentId: f.leader.id });
+  const intern = await f.member("intern");
+  await f.call("setSupervisor", { teamId: f.team.id, agentId: intern.id, reportsToAgentId: aide.id });
+  const task = await f.call("assignTask", { teamId: f.team.id, assigneeAgentId: f.leader.id, brief: "Cover the beat" });
+  await eventually(() => f.starts.length === 1);
+  const leader = f.runner(f.starts[0]);
+  const sub = await f.call("delegate", { to: aide.id, brief: "Dig the archive" }, leader);
+  await eventually(() => f.starts.some(s => s.input.task.id === sub.taskId));
+  const aideActor = f.runner(f.starts.find(s => s.input.task.id === sub.taskId));
+  const asked = await f.call("delegate", { new: { name: "scout" }, brief: "Scout" }, aideActor);
+  assert.equal(asked.approval.params.ancestry.taskId, task.id);
+  assert.equal(asked.approval.params.ancestry.parentDelegationId, sub.taskId);
+  const done = await approve(f, asked);
+  const d = f.store.state.delegations[done.taskId];
+  assert.equal(d.taskId, task.id, "the grandchild brief stays under the requesting task");
+  assert.equal(d.parentDelegationId, sub.taskId, "the approved brief extends the delegation it was asked from");
+});
+
+test("a task cancelled while the card waited leaves nothing for the approval to hang onto", async t => {
+  const f = await fixture(t);
+  const task = await f.call("assignTask", { teamId: f.team.id, assigneeAgentId: f.leader.id, brief: "Ship the survey" });
+  await eventually(() => f.starts.length === 1);
+  const leader = f.runner(f.starts[0]);
+  const asked = await f.call("delegate", { new: { name: "scout" }, brief: "Scout" }, leader);
+  f.starts[0].finish({ content: "" });
+  await eventually(() => settled(runOf(f, leader.sessionId)));
+  await f.call("cancelTask", { taskId: task.id });
+  const done = await approve(f, asked);
+  const d = f.store.state.delegations[done.taskId];
+  assert.equal(d.taskId, undefined, "the cancelled task adopts nothing");
+  assert.equal(d.parentDelegationId, undefined);
+  assert.equal(d.originSessionId, leader.sessionId, "the brief still runs for the conversation that asked");
+  assert.equal(d.dispatch, true);
+});
+
+test("an illegitimate retire request never reaches the Inbox", async t => {
+  const f = await fixture(t);
+  const leader = await conversation(f);
+  const pending = () => Object.values(f.store.state.approvals).length;
+  await assert.rejects(f.call("delegate", { retire: "ghost" }, leader), { code: "FORBIDDEN" });
+  const outsider = await f.member("outsider");
+  await assert.rejects(f.call("delegate", { retire: outsider.id }, leader), { code: "FORBIDDEN" });
+  assert.equal(pending(), 0, "no card for a member the leader did not add");
+  const added = await approve(f, await f.call("delegate", { new: { name: "temp" }, brief: "Temp work" }, leader));
+  await eventually(() => f.starts.some(s => s.input.task.id === added.taskId));
+  await assert.rejects(f.call("delegate", { retire: "temp" }, leader), { code: "MEMBER_BUSY" }, "still busy while its brief runs");
+  assert.equal(pending(), 0);
+  f.starts.find(s => s.input.task.id === added.taskId).finish({ content: "done" });
+  await eventually(() => f.store.state.delegations[added.taskId].status === "done");
+  const leaf = await f.member("leaf");
+  await f.call("setSupervisor", { teamId: f.team.id, agentId: leaf.id, reportsToAgentId: added.agentId });
+  await assert.rejects(f.call("delegate", { retire: "temp" }, leader), { code: "HAS_REPORTS" });
+  assert.equal(pending(), 0);
+});
+
+test("repeating a member gate returns the same pending card instead of stacking the Inbox", async t => {
+  const f = await fixture(t);
+  const leader = await conversation(f);
+  const first = await f.call("delegate", { new: { name: "scout" }, brief: "Scout the market" }, leader);
+  const again = await f.call("delegate", { new: { name: "scout" }, brief: "Scout it differently" }, leader);
+  assert.equal(again.approval.id, first.approval.id, "the same folder asks for the same decision once");
+  assert.equal(Object.values(f.store.state.approvals).length, 1);
+  const other = await f.call("delegate", { new: { name: "scribe" }, brief: "Scribe" }, leader);
+  assert.notEqual(other.approval.id, first.approval.id, "a different folder gets its own card");
+  assert.equal(Object.values(f.store.state.approvals).length, 2);
+  const added = await approve(f, other);
+  await eventually(() => f.starts.some(s => s.input.task.id === added.taskId));
+  f.starts.find(s => s.input.task.id === added.taskId).finish({ content: "done" });
+  await eventually(() => f.store.state.delegations[added.taskId].status === "done");
+  const retire1 = await f.call("delegate", { retire: "scribe" }, leader);
+  const retire2 = await f.call("delegate", { retire: added.agentId }, leader);
+  assert.equal(retire2.approval.id, retire1.approval.id, "retiring the same member twice asks once");
+  assert.equal(Object.values(f.store.state.approvals).length, 2, "the scout card and the retire card");
+  await approve(f, retire1);
+  assert.equal(f.store.state.memberships[f.team.id + "/" + added.agentId], undefined);
+});

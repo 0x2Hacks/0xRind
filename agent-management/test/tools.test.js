@@ -72,3 +72,11 @@ test("brief echo: receipts carry the original brief next to the reply; legacy re
 
   assert.deepEqual(Object.keys(withBrief.settled[0]).sort(), ["assignee", "status", "taskId"], "structured payload still travels once, without the brief");
 });
+
+test("member gate guidance stays inside the member's own tools", () => {
+  const delegate = toolsFor("agent", { supervises: true, task: true }).find(tool => tool.name === "delegate");
+  assert.ok(!delegate.description.includes("snapshot.approvals"), "members have no snapshot tool to check");
+  assert.match(delegate.description, /the member is created and the brief starts on its own/);
+  assert.match(delegate.description, /a decline changes nothing/);
+  assert.match(delegate.description, /once its work is finished — nothing changes until they approve/);
+});
