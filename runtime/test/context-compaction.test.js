@@ -30,9 +30,12 @@ import {
   buildContextSnapshot,
   buildRindDocContext,
   buildUsageRecord,
+  buildCompactPrompt,
   extractUsageDict,
   isCompactBoundaryMessage,
   normalizeSamplingUsage,
+  validateCompactHandoffBoundary,
+  validateModelMessageBoundary,
   writePlan,
 } from "../dist/index.js";
 
@@ -235,12 +238,12 @@ test("usage extraction, sampling normalization, context anchoring, and usage rec
 
 test("ContextBudget, ContextEstimator, and ContextManager token pressure & anchor delta thresholds", async t => {
   assert.equal(DEFAULT_CONTEXT_WINDOW_TOKENS, 256000);
-  assert.equal(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT_PERCENT, 90);
+  assert.equal(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT_PERCENT, 75);
 
   const defaultBudget = ContextBudget.default();
   assert.equal(defaultBudget.resolvedContextWindowTokens(), 256000);
-  assert.equal(defaultBudget.resolvedAutoCompactTokenLimitPercent(), 90);
-  assert.equal(defaultBudget.resolvedAutoCompactTokenLimit(), 230400);
+  assert.equal(defaultBudget.resolvedAutoCompactTokenLimitPercent(), 75);
+  assert.equal(defaultBudget.resolvedAutoCompactTokenLimit(), 192000);
 
   const smallBudget = new ContextBudget({
     contextWindowTokens: 1000,
@@ -1047,4 +1050,284 @@ test("user_intent_anchor falls back to pinned user requests across llm_inline (E
     }
     assert.ok(!JSON.stringify(built.internal_messages).includes("user_intent_anchor"), `${tc.name} keeps internal_messages clean`);
   }
+});
+
+test("auto-compact default drops to 75% while explicit percent configuration still overrides", () => {
+  const overrideBudget = new ContextBudget({ contextWindowTokens: 200, autoCompactTokenLimitPercent: 90 });
+  assert.equal(overrideBudget.resolvedAutoCompactTokenLimitPercent(), 90);
+  assert.equal(overrideBudget.resolvedAutoCompactTokenLimit(), 180);
+  const overrideBudget75 = new ContextBudget({ contextWindowTokens: 200, autoCompactTokenLimitPercent: 75 });
+  assert.equal(overrideBudget75.resolvedAutoCompactTokenLimit(), 150);
+});
+
+test("tool-output pruning folds oversized old tool outputs in the request view only, protecting recent 3 turns", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-prune-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+
+  const bigOutput = seed => `output-${seed} head marker; ` + "z".repeat(3600) + ` tail marker ${seed}`;
+  const persistTurn = async (index, oversized) => {
+    await store.persistUserInput(`question ${index}`);
+    if (!oversized) return;
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: `call_${index}`, name: "search_code", raw_args: '{"query":"x"}' }] },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall(
+      `call_${index}`,
+      "search_code",
+      { query: "x" },
+      '{"query":"x"}',
+      now,
+      now,
+      bigOutput(index),
+      bigOutput(index),
+    );
+    await store.persistMessage("tool", bigOutput(index), { toolCallId: `call_${index}`, toolName: "search_code" });
+  };
+  await persistTurn(1, true);
+  await persistTurn(2, true);
+  await persistTurn(3, true);
+  await persistTurn(4, true);
+  await store.persistUserInput("question 5 (latest)");
+
+  const tightManager = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 1000 })),
+  });
+  const built = await tightManager.buildMessagesAsync(store, { includeSkillCatalog: false });
+
+  assert.equal(built.stats.tool_output_pruning?.applied, true);
+  assert.equal(built.stats.tool_output_pruning.folded_messages, 2);
+  assert.ok(built.stats.tool_output_pruning.chars_saved > 0);
+  assert.equal(built.stats.tool_output_pruning.soft_threshold_tokens, 550);
+
+  const byCallId = new Map(
+    built.messages.filter(m => m.role === "tool").map(m => [String(m.tool_call_id), m]),
+  );
+  for (const callId of ["call_1", "call_2"]) {
+    const folded = byCallId.get(callId);
+    assert.ok(folded, `expected folded view for ${callId}`);
+    assert.match(String(folded.content), /^\[tool output pruned for request budget\] tool=search_code /);
+    assert.match(String(folded.content), new RegExp(`chars=${bigOutput(callId.slice(5)).length}`));
+    assert.match(String(folded.content), new RegExp(`tool_call_id=${callId}`));
+    assert.match(String(folded.content), /tool_calls\.jsonl/);
+    assert.ok(String(folded.content).includes("output-" + callId.slice(5) + " head marker"));
+    assert.equal(String(folded.content).includes(`tail marker ${callId.slice(5)}`), false);
+    assert.ok(String(folded.content).length <= 500, "placeholder keeps only a short preview");
+  }
+  for (const callId of ["call_3", "call_4"]) {
+    const verbatim = byCallId.get(callId);
+    assert.ok(verbatim, `expected verbatim view for ${callId}`);
+    assert.equal(String(verbatim.content), bigOutput(callId.slice(5)));
+  }
+
+  assert.equal(built.decisions.auto_compact_token_limit_reached, true, "decisions still computed from full estimate");
+  assert.ok(
+    validateModelMessageBoundary(built.messages).ok,
+    "pruned request view keeps assistant/tool pairing intact",
+  );
+
+  const internalByCallId = new Map(
+    built.internal_messages.filter(m => m.role === "tool").map(m => [String(m.tool_call_id), m]),
+  );
+  for (const callId of ["call_1", "call_2", "call_3", "call_4"]) {
+    assert.equal(String(internalByCallId.get(callId).content), bigOutput(callId.slice(5)));
+  }
+
+  const persisted = await store.loadMessages();
+  const persistedTools = persisted.filter(m => m.role === "tool");
+  assert.equal(persistedTools.length, 4);
+  for (const toolMessage of persistedTools) {
+    assert.equal(
+      String(toolMessage.content).length,
+      bigOutput(String(toolMessage.tool_call_id).slice(5)).length,
+      "persisted messages.jsonl keeps full tool outputs",
+    );
+  }
+
+  const again = await tightManager.buildMessagesAsync(store, { includeSkillCatalog: false });
+  assert.deepEqual(again.messages, built.messages, "pruning is deterministic between identical builds");
+
+  const wideManager = new ContextManager();
+  const wideBuilt = await wideManager.buildMessagesAsync(store, { includeSkillCatalog: false });
+  assert.equal("tool_output_pruning" in wideBuilt.stats, false);
+  const wideTools = wideBuilt.messages.filter(m => m.role === "tool");
+  assert.equal(wideTools.length, 4);
+  for (const toolMessage of wideTools) {
+    assert.equal(String(toolMessage.content), bigOutput(String(toolMessage.tool_call_id).slice(5)));
+  }
+});
+
+test("buildCompactPrompt requires the Active Truth & Superseded Artifacts section and keeps existing sections", () => {
+  const [system, user] = buildCompactPrompt(JSON.stringify({ history: [], retained_recent_messages: [] }));
+  assert.match(String(system.content), /Active Truth/);
+  assert.match(String(system.content), /manifest/);
+  assert.match(String(system.content), /authoritative files on disk/);
+  assert.match(String(user.content), /## Active Truth & Superseded Artifacts/);
+  assert.match(String(user.content), /"ACTIVE"/);
+  assert.match(String(user.content), /"SUPERSEDED \/ DO NOT USE"/);
+  assert.match(String(user.content), /falsified hypotheses/);
+  assert.match(String(user.content), /User's original requests \(verbatim quotes/);
+  assert.match(String(user.content), /Compression corpus JSON:/);
+});
+
+test("deterministic fallback handoff emits Active Truth & Superseded Artifacts from persisted tool calls", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-active-truth-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+
+  await store.persistUserInput("produce the quarterly manifest");
+  await store.persistMessage("assistant", "", {
+    meta: {
+      tool_calls: [
+        { id: "w_call", name: "write_file", raw_args: '{"path":"/tmp/report/manifest.json"}' },
+        { id: "e_call", name: "edit_file", raw_args: '{"path":"/tmp/report/STATE.md"}' },
+      ],
+    },
+  });
+  const now = store.nowIso();
+  await store.persistToolCall(
+    "w_call",
+    "write_file",
+    { path: "/tmp/report/manifest.json" },
+    '{"path":"/tmp/report/manifest.json"}',
+    now,
+    now,
+    "written",
+    "written",
+  );
+  await store.persistToolCall(
+    "e_call",
+    "edit_file",
+    { path: "/tmp/report/STATE.md" },
+    '{"path":"/tmp/report/STATE.md"}',
+    now,
+    now,
+    "edited",
+    "edited",
+  );
+  await store.persistMessage("tool", "written", { toolCallId: "w_call", toolName: "write_file" });
+  await store.persistMessage("tool", "edited", { toolCallId: "e_call", toolName: "edit_file" });
+  await store.persistMessage("assistant", "Manifest written; state updated.");
+  await store.persistUserInput("latest follow-up question");
+
+  const built = await new ContextManager().buildMessagesAsync(store, { includeSkillCatalog: false });
+  const failingClient = {
+    async create() {
+      throw new ProviderError("forced deterministic fallback");
+    },
+  };
+  const record = await new CompactionService().compactAsync(store, built.internal_messages, failingClient, {
+    reason: "manual",
+    phase: "manual",
+    contextStats: { context_window_tokens: 32000 },
+  });
+  assert.equal(record.strategy, "deterministic_fallback");
+  const handoff = String(record.handoff_message.content);
+  assert.match(handoff, /## Active Truth & Superseded Artifacts/);
+  assert.match(handoff, /ACTIVE: files currently authoritative on disk/);
+  assert.match(handoff, /- \/tmp\/report\/manifest\.json \(latest mutation: write_file\)/);
+  assert.match(handoff, /- \/tmp\/report\/STATE\.md \(latest mutation: edit_file\)/);
+  assert.match(handoff, /SUPERSEDED \/ DO NOT USE/);
+  assert.match(handoff, /- versions of \/tmp\/report\/manifest\.json written before the latest write_file/);
+  assert.doesNotMatch(handoff, /versions of \/tmp\/report\/STATE\.md/);
+  assert.match(handoff, /<user_request>\nproduce the quarterly manifest\n<\/user_request>/);
+
+  const noMutationRecord = await new CompactionService().compactAsync(
+    store,
+    [built.internal_messages[0]],
+    failingClient,
+    { reason: "manual", phase: "manual", contextStats: { context_window_tokens: 32000 } },
+  );
+  const plainHandoff = String(noMutationRecord.handoff_message.content);
+  assert.match(plainHandoff, /## Active Truth & Superseded Artifacts/);
+  assert.match(plainHandoff, /No authoritative file mutations were recorded in the compacted range/);
+  assert.match(plainHandoff, /SUPERSEDED \/ DO NOT USE: None recorded\./);
+});
+
+test("tail-window preservation retains up to two recent turns and degrades to full fold safely", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-tail-window-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await store.initialize();
+
+  const chunk = "u".repeat(2800);
+  for (let turn = 1; turn <= 5; turn += 1) {
+    await store.persistUserInput(`turn ${turn} question about ${chunk}`);
+    await store.persistMessage("assistant", `turn ${turn} answer about ${chunk}`);
+  }
+
+  const contextManager = new ContextManager();
+  const built = await contextManager.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+  const rawCount = built.internal_messages.length;
+
+  const service = new CompactionService();
+  const record = await service.compactAsync(store, built.internal_messages, {
+    async create() {
+      return {
+        content: "Tail-window handoff: early turns summarized.",
+        tool_calls: [],
+        usage: { input_tokens: 90, output_tokens: 30, cached_input_tokens: 0, reasoning_output_tokens: 0 },
+        reasoning_content: null,
+        finish_reason: "stop",
+      };
+    },
+  }, {
+    reason: "auto",
+    phase: "mid_turn",
+    contextStats: { context_window_tokens: 100000 },
+  });
+
+  const source = record.source;
+  assert.equal(source.message_start_index, 0);
+  const cut = source.message_end_index_exclusive;
+  assert.ok(cut < rawCount, `expected partial fold, cut=${cut} rawCount=${rawCount}`);
+  assert.equal(cut, rawCount - 4, "exactly the last two user->assistant turns stay verbatim");
+
+  await store.persistCompaction(record);
+  const rebuilt = await contextManager.buildMessagesAsync(store, { includeSkillCatalog: false });
+  const validation = validateCompactHandoffBoundary(rebuilt.messages);
+  assert.equal(validation.ok, true);
+  const contents = rebuilt.messages.map(m => String(m.content || ""));
+  assert.ok(contents.some(c => c.includes("Tail-window handoff: early turns summarized.")));
+  assert.ok(contents.some(c => c.startsWith("turn 5 question")), "latest turn stays verbatim");
+  assert.ok(contents.some(c => c.startsWith("turn 4 question")), "second-to-last turn stays verbatim");
+  assert.equal(contents.some(c => c.startsWith("turn 1 question")), false, "old turns are compacted away");
+
+  // Oversized latest unit (mid_turn-style) degrades smoothly to a full fold.
+  const bigStore = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+  await bigStore.initialize();
+  for (let turn = 1; turn <= 3; turn += 1) {
+    await bigStore.persistUserInput(`small turn ${turn}`);
+    await bigStore.persistMessage("assistant", `small answer ${turn}`);
+  }
+  await bigStore.persistUserInput("huge latest turn");
+  await bigStore.persistMessage("assistant", "H".repeat(60000));
+  const bigBuilt = await contextManager.buildMessagesAsync(bigStore, { includeSkillCatalog: false, includeIds: true });
+  const bigRecord = await service.compactAsync(bigStore, bigBuilt.internal_messages, {
+    async create() {
+      return {
+        content: "Full-fold handoff after oversized tail degradation.",
+        tool_calls: [],
+        usage: { input_tokens: 90, output_tokens: 30, cached_input_tokens: 0, reasoning_output_tokens: 0 },
+        reasoning_content: null,
+        finish_reason: "stop",
+      };
+    },
+  }, {
+    reason: "auto",
+    phase: "mid_turn",
+    contextStats: { context_window_tokens: 100000 },
+  });
+  assert.equal(bigRecord.source.message_end_index_exclusive, bigBuilt.internal_messages.length, "oversized tail full-folds");
+  await bigStore.persistCompaction(bigRecord);
+  const bigRebuilt = await contextManager.buildMessagesAsync(bigStore, { includeSkillCatalog: false });
+  assert.equal(validateCompactHandoffBoundary(bigRebuilt.messages).ok, true);
+
+  // Explicit keepRecentTokens: 0 (manual/overflow safety policy) full-folds too.
+  const rawMessages = await store.loadMessages();
+  const zeroFold = service.buildCompaction(rawMessages, { toolRecords: [], keepRecentTokens: 0 });
+  assert.equal(zeroFold.source.message_end_index_exclusive, rawMessages.length);
 });
