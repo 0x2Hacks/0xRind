@@ -681,7 +681,9 @@ export class CompactionService {
       diagnostics,
       handoffMessages: contextMessages,
       strategy: "deterministic_fallback",
-      keepRecentTokens: this.tailWindowTokens(window),
+      // Only auto compaction keeps the recent-turn tail window; manual /compact
+      // and overflow recovery must full-fold to guarantee headroom.
+      keepRecentTokens: reason === "auto" ? this.tailWindowTokens(window) : 0,
     });
 
     const corpus = this.buildCompressionCorpus(contextMessages);
@@ -926,15 +928,30 @@ export class CompactionService {
     if (turns.length === 0 || keepRecentTokens <= 0) {
       return messages.length;
     }
+    const toolSizes = new Map<string, string>();
     const toolImages = new Map<string, unknown>();
     for (const rec of toolRecords) {
       if (rec && typeof rec === "object" && rec.id) {
+        const modelContent = rec.model_content;
+        if (typeof modelContent === "string") {
+          toolSizes.set(String(rec.id), modelContent);
+        }
         toolImages.set(String(rec.id), rec.attachments ?? []);
       }
     }
 
+    // messages.jsonl persists role:"tool" rows with an empty content; the real
+    // output lives in the tool record's model_content, so sizing must splice it
+    // back in (on copied rows) before estimating, or oversized turns collapse
+    // into ~zero-token estimates and never trigger the full-fold fallback.
     const turnTokens = (start: number, end: number): number =>
-      this._estimator.estimateMessages(messages.slice(start, end)).estimated_input_tokens;
+      this._estimator.estimateMessages(
+        messages.slice(start, end).map(m => {
+          if (m.role !== "tool") return m;
+          const persisted = toolSizes.get(String(m.tool_call_id || ""));
+          return persisted === undefined ? m : { ...m, content: persisted };
+        }),
+      ).estimated_input_tokens;
     const turnImages = (start: number, end: number): Record<string, unknown>[] =>
       messages.slice(start, end).map(m => ({
         attachments:
@@ -1630,10 +1647,25 @@ export class ContextManager {
     for (const m of finalMessages) {
       if (m.role === "tool") toolMessageCount += 1;
     }
-    const autoCompactStatus = await this.buildTokenPressureStatus(session, finalEstimate);
     const contextWindowTokens = budget.resolvedContextWindowTokens();
+
+    // Soft tool-output pruning (view-only) shrinks the outbound request when the
+    // raw estimate crosses the soft threshold. Pressure status, usage percent,
+    // and the auto-compact decision are then computed on the pruned view, so
+    // pruning genuinely defers auto compaction. internal_messages and persisted
+    // JSONL keep the full contents; stats carry both estimates.
+    let modelMessages = finalMessages;
+    let effectiveEstimate = finalEstimate;
+    const pruned = this.pruneToolOutputsForRequest(finalMessages, finalEstimate, contextWindowTokens);
+    if (pruned) {
+      modelMessages = pruned.messages;
+      effectiveEstimate = this._estimator.estimateMessages(modelMessages, {
+        toolSchemas: options?.toolSchemas,
+      });
+    }
+    const autoCompactStatus = await this.buildTokenPressureStatus(session, effectiveEstimate);
     const contextUsagePercent =
-      finalEstimate.estimated_input_tokens / Math.max(1, contextWindowTokens);
+      effectiveEstimate.estimated_input_tokens / Math.max(1, contextWindowTokens);
 
     const stats: Record<string, unknown> = {
       message_count: messages.length,
@@ -1641,12 +1673,12 @@ export class ContextManager {
       pending_message_count: pending.length,
       tool_message_count: toolMessageCount,
       hot_message_count: hotMessageCount,
-      estimated_input_tokens: finalEstimate.estimated_input_tokens,
-      estimated_chars: finalEstimate.estimated_chars,
-      system_tokens: finalEstimate.system_tokens,
-      conversation_tokens: finalEstimate.conversation_tokens,
-      tool_tokens: finalEstimate.tool_tokens,
-      tool_schema_tokens: finalEstimate.tool_schema_tokens,
+      estimated_input_tokens: effectiveEstimate.estimated_input_tokens,
+      estimated_chars: effectiveEstimate.estimated_chars,
+      system_tokens: effectiveEstimate.system_tokens,
+      conversation_tokens: effectiveEstimate.conversation_tokens,
+      tool_tokens: effectiveEstimate.tool_tokens,
+      tool_schema_tokens: effectiveEstimate.tool_schema_tokens,
       context_window_tokens: contextWindowTokens,
       auto_compact_token_limit_percent: budget.resolvedAutoCompactTokenLimitPercent(),
       auto_compact_token_limit: budget.resolvedAutoCompactTokenLimit(),
@@ -1656,27 +1688,7 @@ export class ContextManager {
       ...rindStats,
       ...skillStats,
     };
-
-    const decisions: Record<string, unknown> = {
-      mode: "session_backed",
-      source: "session_queries",
-      uses_pending_overlay: pending.length > 0,
-      over_conversation_budget:
-        finalEstimate.conversation_tokens >= budget.conversation_budget_tokens,
-      over_tool_budget: finalEstimate.tool_tokens >= budget.tool_budget_tokens,
-      over_system_budget: finalEstimate.system_tokens >= budget.system_budget_tokens,
-      auto_compact_token_limit_reached: autoCompactStatus.auto_compact_token_limit_reached,
-      ...rindDecisions,
-      ...skillDecisions,
-    };
-
-    // Soft tool-output pruning (view-only) shrinks the outbound request when the
-    // estimate crosses the soft threshold; internal_messages, stats pressure, and
-    // persisted JSONL keep the full contents, so compaction decisions are unchanged.
-    let modelMessages = finalMessages;
-    const pruned = this.pruneToolOutputsForRequest(finalMessages, finalEstimate, contextWindowTokens);
     if (pruned) {
-      modelMessages = pruned.messages;
       stats.tool_output_pruning = {
         applied: true,
         folded_messages: pruned.folded,
@@ -1687,8 +1699,24 @@ export class ContextManager {
             (contextWindowTokens * Math.min(100, Math.max(1, this.toolOutputPruning.softPercent))) / 100,
           ),
         ),
+        raw_estimated_input_tokens: finalEstimate.estimated_input_tokens,
+        pruned_estimated_input_tokens: effectiveEstimate.estimated_input_tokens,
       };
     }
+
+    const decisions: Record<string, unknown> = {
+      mode: "session_backed",
+      source: "session_queries",
+      uses_pending_overlay: pending.length > 0,
+      over_conversation_budget:
+        effectiveEstimate.conversation_tokens >= budget.conversation_budget_tokens,
+      over_tool_budget: effectiveEstimate.tool_tokens >= budget.tool_budget_tokens,
+      over_system_budget: effectiveEstimate.system_tokens >= budget.system_budget_tokens,
+      auto_compact_token_limit_reached: autoCompactStatus.auto_compact_token_limit_reached,
+      ...rindDecisions,
+      ...skillDecisions,
+    };
+
     // Knife 2: mount the intent anchor on the outbound model request view
     // (`finalMessages` -> `context.messages` -> LLM) only. `internal_messages`
     // (used by context snapshots and compaction) and persisted JSONL (TUI) stay clean.

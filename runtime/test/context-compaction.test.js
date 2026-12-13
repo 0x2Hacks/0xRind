@@ -583,7 +583,10 @@ test("AgentRuntime and CompactionService recover from context_length_exceeded vi
 
   const budget = new ContextBudget({
     contextWindowTokens: 500,
-    hardLimitTokens: 450,
+    // Low hard limit on purpose: since context_length_error compaction now
+    // full-folds (keepRecentTokens 0), the post-compact context must still sit
+    // above the hard limit so the rescue pass has something to shrink.
+    hardLimitTokens: 120,
     autoCompactEnabled: false,
   });
   const contextManager = new ContextManager({
@@ -632,7 +635,7 @@ test("AgentRuntime and CompactionService recover from context_length_exceeded vi
   );
   assert.equal(
     budget.hard_limit_tokens,
-    450,
+    120,
     "Original hard_limit_tokens must be restored after turn completes",
   );
 });
@@ -1330,4 +1333,195 @@ test("tail-window preservation retains up to two recent turns and degrades to fu
   const rawMessages = await store.loadMessages();
   const zeroFold = service.buildCompaction(rawMessages, { toolRecords: [], keepRecentTokens: 0 });
   assert.equal(zeroFold.source.message_end_index_exclusive, rawMessages.length);
+});
+
+test("pruning defers auto compaction: pressure decision is computed on the pruned request view", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-prune-defer-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const makeStore = async () => {
+    const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+    await store.initialize();
+    return store;
+  };
+  const persistToolTurn = async (store, index, contentChars) => {
+    await store.persistUserInput(`question ${index}`);
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: `call_${index}`, name: "search_code", raw_args: '{"query":"x"}' }] },
+    });
+    const content = `out-${index}; ` + "w".repeat(contentChars);
+    const now = store.nowIso();
+    await store.persistToolCall(`call_${index}`, "search_code", { query: "x" }, '{"query":"x"}', now, now, content, content);
+    await store.persistMessage("tool", "", { toolCallId: `call_${index}`, toolName: "search_code" });
+    await store.persistMessage("assistant", `done ${index}`);
+  };
+
+  // Case 1: raw estimate is above the 75% limit, pruning pulls it below -> no auto compact.
+  const smallStore = await makeStore();
+  await persistToolTurn(smallStore, 1, 2800);
+  await persistToolTurn(smallStore, 2, 2800);
+  for (const index of [3, 4, 5]) {
+    await smallStore.persistUserInput(`question ${index}`);
+    await smallStore.persistMessage("assistant", `done ${index}`);
+  }
+  const manager = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 1000 })),
+  });
+  const smallBuilt = await manager.buildMessagesAsync(smallStore, { includeSkillCatalog: false });
+
+  assert.equal(smallBuilt.stats.tool_output_pruning?.applied, true);
+  assert.equal(smallBuilt.stats.tool_output_pruning.folded_messages, 2);
+  assert.ok(
+    smallBuilt.stats.tool_output_pruning.raw_estimated_input_tokens >= 750,
+    `raw estimate should exceed the 75% limit, got ${smallBuilt.stats.tool_output_pruning.raw_estimated_input_tokens}`,
+  );
+  assert.ok(
+    smallBuilt.stats.tool_output_pruning.pruned_estimated_input_tokens < 750,
+    `pruned estimate should drop below the limit, got ${smallBuilt.stats.tool_output_pruning.pruned_estimated_input_tokens}`,
+  );
+  assert.equal(smallBuilt.stats.estimated_input_tokens, smallBuilt.stats.tool_output_pruning.pruned_estimated_input_tokens);
+  assert.equal(
+    smallBuilt.decisions.auto_compact_token_limit_reached,
+    false,
+    "pruning must defer auto compaction when the pruned view is below the limit",
+  );
+  const internalTools = smallBuilt.internal_messages.filter(m => m.role === "tool");
+  assert.equal(internalTools.length, 2);
+  for (const toolMessage of internalTools) {
+    assert.equal(String(toolMessage.content).length, 2800 + 7, "internal view keeps full outputs");
+  }
+
+  // Case 2: pruning still leaves the view at/above the limit (protected recent turns are large) -> compact fires.
+  const bigStore = await makeStore();
+  await persistToolTurn(bigStore, 1, 2800);
+  for (const index of [3, 4]) {
+    await persistToolTurn(bigStore, index, 2800);
+  }
+  await bigStore.persistUserInput("question 5 (latest)");
+  await bigStore.persistMessage("assistant", "done 5");
+  const bigBuilt = await manager.buildMessagesAsync(bigStore, { includeSkillCatalog: false });
+  assert.equal(bigBuilt.stats.tool_output_pruning?.applied, true);
+  assert.equal(bigBuilt.stats.tool_output_pruning.folded_messages, 1, "only the old-turn output folds");
+  assert.ok(
+    bigBuilt.stats.tool_output_pruning.pruned_estimated_input_tokens >= 750,
+    `pruned estimate stays at/above the limit, got ${bigBuilt.stats.tool_output_pruning.pruned_estimated_input_tokens}`,
+  );
+  assert.equal(bigBuilt.decisions.auto_compact_token_limit_reached, true);
+});
+
+test("tail-window sizing splices tool-record model_content back into empty tool rows", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-tail-record-size-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const makeStore = async () => {
+    const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+    await store.initialize();
+    return store;
+  };
+  const persistHugeTurn = async (store, contentChars) => {
+    await store.persistUserInput("huge latest turn");
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: "call_big", name: "search_code", raw_args: "{}" }] },
+    });
+    const content = "Q".repeat(contentChars);
+    const now = store.nowIso();
+    await store.persistToolCall("call_big", "search_code", {}, "{}", now, now, content, content);
+    await store.persistMessage("tool", "", { toolCallId: "call_big", toolName: "search_code" });
+    await store.persistMessage("assistant", "done");
+  };
+  const compact = async (store, client) => {
+    const built = await new ContextManager().buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const rawCount = built.internal_messages.length;
+    const record = await new CompactionService().compactAsync(store, built.internal_messages, client, {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    return { record, rawCount };
+  };
+  const client = {
+    async create() {
+      return {
+        content: "Handoff summary.",
+        tool_calls: [],
+        usage: { input_tokens: 90, output_tokens: 30, cached_input_tokens: 0, reasoning_output_tokens: 0 },
+        reasoning_content: null,
+        finish_reason: "stop",
+      };
+    },
+  };
+
+  // 150KB model_content in the latest turn -> ~43K estimated tokens > 12000 cap -> full fold.
+  const bigStore = await makeStore();
+  for (let turn = 1; turn <= 3; turn += 1) {
+    await bigStore.persistUserInput(`small turn ${turn}`);
+    await bigStore.persistMessage("assistant", `small answer ${turn}`);
+  }
+  await persistHugeTurn(bigStore, 150000);
+  const bigResult = await compact(bigStore, client);
+  assert.equal(
+    bigResult.record.source.message_end_index_exclusive,
+    bigResult.rawCount,
+    "oversized tool output in the latest turn must trigger the full-fold fallback",
+  );
+
+  // Control: same shape with a small model_content keeps the tail window.
+  const smallStore = await makeStore();
+  for (let turn = 1; turn <= 3; turn += 1) {
+    await smallStore.persistUserInput(`small turn ${turn}`);
+    await smallStore.persistMessage("assistant", `small answer ${turn}`);
+  }
+  await persistHugeTurn(smallStore, 100);
+  const smallResult = await compact(smallStore, client);
+  assert.ok(
+    smallResult.record.source.message_end_index_exclusive < smallResult.rawCount,
+    "small tool outputs keep the tail window",
+  );
+});
+
+test("manual and overflow compaction full-fold; only reason=auto keeps the tail window", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-reason-tail-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const client = {
+    async create() {
+      return {
+        content: "Handoff summary.",
+        tool_calls: [],
+        usage: { input_tokens: 90, output_tokens: 30, cached_input_tokens: 0, reasoning_output_tokens: 0 },
+        reasoning_content: null,
+        finish_reason: "stop",
+      };
+    },
+  };
+  const service = new CompactionService();
+  const cutFor = async reason => {
+    // A fresh store per reason: compactAsync persists a compaction boundary,
+    // which would otherwise change the raw message count for later calls.
+    const store = new JsonlSessionStore({ sessionDir: path.join(tmp, "sessions"), workspaceRoot: tmp });
+    await store.initialize();
+    const chunk = "u".repeat(2800);
+    for (let turn = 1; turn <= 5; turn += 1) {
+      await store.persistUserInput(`turn ${turn} question about ${chunk}`);
+      await store.persistMessage("assistant", `turn ${turn} answer about ${chunk}`);
+    }
+    const built = await new ContextManager().buildMessagesAsync(store, {
+      includeSkillCatalog: false,
+      includeIds: true,
+    });
+    const record = await service.compactAsync(store, built.internal_messages, client, {
+      reason,
+      phase: reason === "auto" ? "mid_turn" : "manual",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    return { cut: record.source.message_end_index_exclusive, rawCount: built.internal_messages.length };
+  };
+
+  const manual = await cutFor("manual");
+  assert.equal(manual.cut, manual.rawCount, "manual /compact must full-fold");
+  const overflow = await cutFor("context_length_error");
+  assert.equal(overflow.cut, overflow.rawCount, "overflow recovery must full-fold");
+  const nonAuto = await cutFor("overflow_recovery");
+  assert.equal(nonAuto.cut, nonAuto.rawCount, "any non-auto reason must full-fold");
+  const auto = await cutFor("auto");
+  assert.equal(auto.cut, auto.rawCount - 4, "auto keeps exactly the last two turns");
 });
