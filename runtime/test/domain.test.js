@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   CancellationTokenSource,
   CancelledError,
@@ -256,6 +257,59 @@ test("Commit 17: ask_user_question carries the decision-brief disciplines, and b
   for (const line of disciplines) assert.ok(refreshed.includes(line), `not upgraded: ${line}`);
   assert.match(refreshed, /\/fixture/);
   assert.equal(refreshed, `${buildSystemPrompt({ environment: "" }).trimEnd()}\n${env}`);
+});
+
+// Builtin bodies exactly as earlier builds shipped them. `revision` is the commit
+// whose prompts.ts produced `content`; older builds opened the body with a blank
+// line, which refreshSystemPrompt tolerates.
+function builtinPromptShippedAt(revision) {
+  const fixtures = JSON.parse(
+    readFileSync(new URL("./fixtures/builtin_system_prompts.json", import.meta.url), "utf8"),
+  );
+  const entry = fixtures.find(item => item.revision === revision);
+  assert.ok(entry, `missing builtin prompt fixture for ${revision}`);
+  return entry.content;
+}
+
+test("Commit 18: the November builtin body auto-refreshes via its registered digest and leaves edited prompts alone", () => {
+  const env = "<environment_context>\nCurrent Working Directory (Project Root): /fixture\n</environment_context>";
+  const close = "</operational_guidelines>";
+  const november = builtinPromptShippedAt("c132a45f");
+  // The fixture must really be the body shipped from b0c8332d to c132a45f. Its
+  // environment sits outside the guidelines and its cwd line already reads `.`,
+  // so trimming the guideline block is the whole normalization.
+  const base = november.slice(0, november.indexOf(close) + close.length).trim();
+  assert.equal(
+    createHash("sha256").update(base, "utf8").digest("hex"),
+    "e5062a92410876d2016297459f810c8756917b17fe395c6f66aa6b9c7bd841c8",
+  );
+  assert.ok(!november.includes("ask_user_question"), "fixture predates the clarification section");
+  assert.ok(november.endsWith(env), "fixture ends with its environment block");
+
+  // The stored body predates the tool-aware variants, so the session's own
+  // prompt flags decide which current body it becomes; the result is exact and
+  // stable.
+  for (const enableUserQuestion of [true, false]) {
+    const options = { enableUserQuestion };
+    const refreshed = refreshSystemPrompt(november, options);
+    assert.equal(refreshed, buildSystemPrompt({ environment: env, ...options }));
+    assert.equal(refreshSystemPrompt(refreshed, options), refreshed, "refresh must be idempotent");
+  }
+  assert.match(refreshSystemPrompt(november), /Brief before you ask/);
+  assert.ok(!refreshSystemPrompt(november, { enableUserQuestion: false }).includes("Brief before you ask"));
+
+  // The environment the session was opened with survives verbatim.
+  const otherEnv = env.replace("/fixture", "/srv/app");
+  const storedElsewhere = november.replace(env, otherEnv);
+  assert.notEqual(storedElsewhere, november);
+  assert.equal(refreshSystemPrompt(storedElsewhere), buildSystemPrompt({ environment: otherEnv }));
+
+  // An unregistered body is never rewritten, even when it opens like the builtin:
+  // the user may have edited it.
+  const edited = november.replace("You are autonomous, efficient", "You are (house rules) autonomous, efficient");
+  assert.notEqual(edited, november);
+  assert.equal(refreshSystemPrompt(edited), edited);
+  assert.equal(refreshSystemPrompt(edited, { enableUserQuestion: false }), edited);
 });
 
 test("multi-question ask_user_question event validation, label badge parsing, and structured answer output", async () => {

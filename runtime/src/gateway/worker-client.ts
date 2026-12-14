@@ -95,6 +95,11 @@ export class WorkerClient {
   private nextRequestId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly sessions = new Set<string>();
+  // `sessions` lists what this process wants and survives a reconnect, so
+  // catchUp() knows what to subscribe again. `subscribed` belongs to the current
+  // connection: it is emptied whenever a new connection is brought up and
+  // refilled as each session/subscribe round trip completes.
+  private readonly subscribed = new Set<string>();
   private readonly eventQueue: QueuedEvent[] = [];
   private eventWaiter: (() => void) | null = null;
   private readerPromise: Promise<void> | null = null;
@@ -130,6 +135,11 @@ export class WorkerClient {
 
   onEvent(callback: EventCallback): void {
     this.callback = callback;
+  }
+
+  /** Whether the current connection has completed `session/subscribe` for this session. */
+  hasSubscription(sessionId: string): boolean {
+    return this.subscribed.has(sessionId);
   }
 
   async start(): Promise<void> {
@@ -217,11 +227,14 @@ export class WorkerClient {
   }
 
   async subscribe(sessionId: string): Promise<void> {
-    if (this.sessions.has(sessionId)) {
+    // While disconnected an already-routed session stays "wanted": the next
+    // catchUp() subscribes it again, exactly as before.
+    if (this.sessions.has(sessionId) && (!this.connected || this.subscribed.has(sessionId))) {
       return;
     }
     await this.request(RuntimeMethod.SESSION_SUBSCRIBE, { session_id: sessionId });
     this.sessions.add(sessionId);
+    this.subscribed.add(sessionId);
   }
 
   private async bringUp(): Promise<void> {
@@ -244,6 +257,9 @@ export class WorkerClient {
 
     this.up = true;
     this.seen.clear();
+    // The Dispatcher keeps subscriptions per connection, so this one starts out
+    // subscribed to nothing until catchUp() or subscribe() says otherwise.
+    this.subscribed.clear();
     this.readerPromise = this.readLoop();
 
     let result: Record<string, unknown>;
@@ -312,6 +328,7 @@ export class WorkerClient {
       const sortedSessions = [...this.sessions].sort();
       for (const sessionId of sortedSessions) {
         await this.request(RuntimeMethod.SESSION_SUBSCRIBE, { session_id: sessionId });
+        this.subscribed.add(sessionId);
       }
       for (const sessionId of sortedSessions) {
         const cursor = this.cursorProvider ? Math.trunc(this.cursorProvider(sessionId)) : 0;

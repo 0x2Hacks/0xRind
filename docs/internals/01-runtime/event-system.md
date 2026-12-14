@@ -19,6 +19,8 @@ Incremental events such as assistant_delta, tool_input_delta, and tool_progress 
 
 Lifecycle events are the exception. `OBSERVE_EVENTS` (turn_started, the terminal states, user_question_requested and user_question_answered, background_wait_changed, session renames and deletes, …) plus the `ask_user_question` tool result pass the subscription gate, because a session the Worker wakes on its own—a team delivery, a queued follow-up, a continuation after a restart—is never subscribed, and the shared Runtime builds its session list and its idle check from exactly these events. Observers receive lifecycle events only; a window that opens the session rebuilds the content from `session/replay`. The list lives in the protocol package so the Dispatcher and the shared Runtime cannot drift apart.
 
+A client that counts durable events must only count the ones it asked for. The message gateway keeps its replay cursor as the number of durable envelopes it has received, and the lifecycle-only stream is a subset of that sequence, so `TurnPump.handleEvent` ignores a live event for a session the current connection has not subscribed to (`WorkerClient.hasSubscription`). The subscription is tracked per connection: a fresh process restores its routes from disk without subscribing, and a reconnect opens a connection that has subscribed to nothing until `catchUp()` runs. Replayed envelopes come from that catch-up and are unaffected.
+
 Events are not a second persistence database. The session saves messages, tool records, and turn state; on reconnect, durable events are projected from these facts. This distinction lets the real-time interface be rich while the on-disk model stays simple.
 
 ## Similar names, three different roles

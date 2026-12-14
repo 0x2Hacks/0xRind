@@ -1,4 +1,5 @@
 import { createDeferred } from "../../dist/domain/cancellation.js";
+import { isObserveEvent } from "../../dist/protocol/runtime-protocol.js";
 
 export const WORKER_CAPABILITY = "rind/session-subscriptions";
 
@@ -131,7 +132,10 @@ export class FakeWorker {
     return sessionId;
   }
 
-  pushEvent(sessionId, event) {
+  // `options.observe` turns on the Dispatcher's subscription gate: lifecycle
+  // events (isObserveEvent) then also reach connections that never subscribed
+  // to the session, while content events stay subscriber-only.
+  pushEvent(sessionId, event, options = {}) {
     const session = this.sessions.get(sessionId);
     if (!session) {
       throw new Error(`Unknown fake session: ${sessionId}`);
@@ -141,7 +145,7 @@ export class FakeWorker {
       session.events.push({ ...event });
     }
     for (const conn of this.connections) {
-      if (conn.subscriptions.has(sessionId)) {
+      if (conn.subscriptions.has(sessionId) || (options.observe && isObserveEvent(event))) {
         conn.send(this.envelope(conn, session, event));
       }
     }
@@ -150,14 +154,14 @@ export class FakeWorker {
     }
   }
 
-  async runTurn(sessionId, events) {
+  async runTurn(sessionId, events, options = {}) {
     const session = this.sessions.get(sessionId);
     if (!session) {
       throw new Error(`Unknown fake session: ${sessionId}`);
     }
     session.nextTurn();
     for (const event of events) {
-      this.pushEvent(sessionId, event);
+      this.pushEvent(sessionId, event, options);
       await new Promise((resolve) => setImmediate(resolve));
     }
   }

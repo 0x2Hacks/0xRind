@@ -161,6 +161,13 @@ const BUILTIN_PROMPT_DIGESTS = new Set([
   // section. Registered so sessions opened on them pick the new section up.
   "f3032553e18d17de91bed2d596b579abd777562806e190ef855f8d990ff73d8c",
   "470efa9cabea3e30c1c8b399f1f295cfa038184b520454cc5b7386319a6a0316",
+  // Commit 18: the single builtin body shipped from b0c8332d (2026-11-11) to
+  // c132a45f (2026-11-18, 96a69c53^). It predates the clarification section and
+  // the tool-aware variants, so no prompt flag split it. Sessions kept opening on
+  // it until 2026-12-06 because the deployed build lagged the repo, which left
+  // the long-lived lead and manager sessions frozen on it. Registered so they
+  // pick the current section up on their next request.
+  "e5062a92410876d2016297459f810c8756917b17fe395c6f66aa6b9c7bd841c8",
 ]);
 
 export interface SystemPromptOptions {

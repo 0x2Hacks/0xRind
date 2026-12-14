@@ -705,6 +705,98 @@ test("WorkerClient enforces capability gate and replays missed events across rec
   assert.equal(received[2].replayed, true);
 });
 
+test("TurnPump ignores live events for sessions the connection has not subscribed to, so the replay cursor stays aligned", async t => {
+  const ws = await withTempDir(t);
+  const fakeWorker = new FakeWorker();
+  const statePath = path.join(ws, ".rind", "state.json");
+  await mkdir(path.dirname(statePath), { recursive: true });
+  const security = { admit: () => ({ allow: true }) };
+  const build = router => {
+    const client = new WorkerClient("ws://fake", null, {
+      transport: new MemoryTransport(fakeWorker),
+      cursorProvider: sid => {
+        const k = router.keyForSession(sid);
+        return k ? router.cursorFor(k) : 0;
+      },
+      reconnectInitialSeconds: 0.02,
+      reconnectMaxSeconds: 0.05,
+    });
+    const pump = new TurnPump({ worker: client, workspaceRoot: ws, security, router });
+    return { client, pump };
+  };
+  const replies = (channel, text) =>
+    channel.sent.filter(s => String(s.payload?.text ?? "").includes(text)).length;
+
+  // A normal turn: the gateway is subscribed and counts every durable event once.
+  const router = new SessionRouter(statePath);
+  const channel = new RecordingChannel("telegram");
+  const { client, pump } = build(router);
+  pump.registerChannel(channel);
+  await client.start();
+  const firstTurn = pump.inbound(makeInbound({ message_ref: "m1", text: "hello" }));
+  await waitUntil(() => fakeWorker.prompts.length === 1, 1000, "prompt dispatched");
+  const sid = fakeWorker.prompts[0][0];
+  const key = router.keyForSession(sid);
+  assert.equal(client.hasSubscription(sid), true);
+  await fakeWorker.runTurn(sid, [
+    { type: "turn_started" },
+    { type: "assistant_message_completed", content: "first reply" },
+    { type: "turn_completed" },
+  ]);
+  await firstTurn;
+  assert.equal(router.cursorFor(key), 3);
+  assert.equal(replies(channel, "first reply"), 1);
+
+  // Reconnect window: the connection dropped and a turn finishes while the new
+  // connection is still in its initialize round trip, subscribed to nothing. The
+  // Dispatcher passes the lifecycle events through; the reply in between does not.
+  fakeWorker.stallMethods.add("initialize");
+  fakeWorker.dropConnections();
+  await waitUntil(() => fakeWorker.stalled.has("initialize"), 2000, "reconnect reached initialize");
+  assert.equal(client.hasSubscription(sid), false);
+  await fakeWorker.runTurn(
+    sid,
+    [
+      { type: "turn_started" },
+      { type: "assistant_message_completed", content: "reply while reconnecting" },
+      { type: "turn_completed" },
+    ],
+    { observe: true },
+  );
+  assert.equal(router.cursorFor(key), 3, "lifecycle-only delivery must not move the cursor");
+  assert.equal(replies(channel, "reply while reconnecting"), 0);
+  fakeWorker.stalled.get("initialize").resolve();
+  await waitUntil(() => router.cursorFor(key) === 6, 2000, "catch-up replay after reconnect");
+  assert.equal(replies(channel, "reply while reconnecting"), 1, "the missed reply arrives once, by replay");
+  assert.equal(client.hasSubscription(sid), true);
+  await client.stop();
+
+  // Startup window: a restarted gateway restores the route and cursor from disk
+  // but has subscribed to nothing yet.
+  fakeWorker.stallMethods.delete("initialize");
+  const restartedRouter = new SessionRouter(statePath);
+  assert.equal(restartedRouter.cursorFor(key), 6, "route and cursor restored from disk");
+  const quiet = new RecordingChannel("telegram");
+  const restarted = build(restartedRouter);
+  restarted.pump.registerChannel(quiet);
+  await restarted.client.start();
+  assert.equal(restarted.client.hasSubscription(sid), false);
+  await fakeWorker.runTurn(
+    sid,
+    [{ type: "turn_started" }, { type: "turn_failed", reason: "unsolicited failure" }],
+    { observe: true },
+  );
+  assert.equal(restartedRouter.cursorFor(key), 6, "startup-window lifecycle events must not move the cursor");
+  assert.deepEqual(quiet.sent, []);
+
+  // Once this connection has subscribed, live events are counted again.
+  await restarted.client.subscribe(sid);
+  assert.equal(restarted.client.hasSubscription(sid), true);
+  fakeWorker.pushEvent(sid, { type: "turn_completed" });
+  await waitUntil(() => restartedRouter.cursorFor(key) === 7, 1000, "subscribed live event counted");
+  await restarted.client.stop();
+});
+
 test("TurnPump end-to-end: turns, follow-up, BUG FIX 1 hyphenated question respond, BUG FIX 5 attachment refs, and offline queue", async t => {
   assert.equal(RuntimeMethod.RIND_USER_QUESTION_RESPOND, "rind/user-question/respond");
 

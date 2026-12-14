@@ -444,6 +444,14 @@ export class TurnPump implements InboundSink {
     replayed = false,
   ): Promise<void> {
     const sessionId = String(envelope.session_id ?? "");
+    // The Dispatcher also delivers lifecycle events to a connection that has not
+    // subscribed to the session, and those are a subset of the durable sequence.
+    // Counting one would move the replay cursor past events this client never
+    // received, so a live event is only honoured once this connection has
+    // subscribed. Replayed envelopes come from catchUp(), which subscribes first.
+    if (!replayed && !this.worker.hasSubscription(sessionId)) {
+      return;
+    }
     const rawEvent = envelope.event;
     const event: Record<string, unknown> =
       rawEvent && typeof rawEvent === "object" && !Array.isArray(rawEvent)

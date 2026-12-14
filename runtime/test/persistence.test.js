@@ -11,6 +11,7 @@ import {
   ToolOutputStore,
   ToolResultNormalizer,
   appendUsageRecord,
+  buildSystemPrompt,
   loadUsageRecords,
   summarizeUsage,
   writePlan,
@@ -450,4 +451,50 @@ test("context diagnostics coalesce into the next durable metadata commit", async
   await restored.initialize();
   assert.equal((await restored.getMetadata()).latest_context_breakdown.estimated_total, 123);
   assert.equal((await restored.getTurnState()).status, "completed");
+});
+
+test("Commit 18: a session stored on the November builtin prompt reads back on the current one, following its tools", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rind-prompt-refresh-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fixtures = JSON.parse(
+    await readFile(new URL("./fixtures/builtin_system_prompts.json", import.meta.url), "utf8"),
+  );
+  const november = fixtures.find(item => item.revision === "c132a45f")?.content;
+  assert.ok(november, "missing builtin prompt fixture for c132a45f");
+  const env = "<environment_context>\nCurrent Working Directory (Project Root): /fixture\n</environment_context>";
+
+  // Open the session the way the November build did, then pin the stored system
+  // row to that build's body verbatim.
+  const writer = new JsonlSessionStore({ sessionDir: root, workspaceRoot: root, systemPrompt: november });
+  await writer.initialize();
+  await writer.persistUserInput("hello");
+  const file = path.join(root, String(writer.sessionId), "messages.jsonl");
+  const rows = (await readFile(file, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+  assert.equal(rows[0].role, "system");
+  rows[0].content = november;
+  await writeFile(file, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+
+  // Resuming projects the stored row through refreshSystemPrompt on every read.
+  const restored = new JsonlSessionStore({ sessionDir: root, sessionId: writer.sessionId, workspaceRoot: root });
+  await restored.initialize();
+  const storedSystem = async () => {
+    const system = await restored.getMessagesSlice({ roles: ["system"] });
+    assert.equal(system.length, 1);
+    return system[0].content;
+  };
+  assert.equal(await storedSystem(), buildSystemPrompt({ environment: env }));
+
+  // The flags follow the tools the session actually runs with.
+  const tools = ["read_file", "bash"];
+  restored.configurePromptTools({ tools, enableUserQuestion: false });
+  assert.equal(await storedSystem(), buildSystemPrompt({ environment: env, tools, enableUserQuestion: false }));
+  restored.configurePromptTools({ enableUserQuestion: true });
+  assert.equal(await storedSystem(), buildSystemPrompt({ environment: env }));
+
+  // A read never rewrites what the session stored.
+  assert.equal(JSON.parse((await readFile(file, "utf8")).split("\n")[0]).content, november);
+  // The conversation itself is untouched by the prompt refresh.
+  const conversation = await restored.getMessagesSlice({ roles: ["user"] });
+  assert.equal(conversation.length, 1);
+  assert.equal(conversation[0].content, "hello");
 });
