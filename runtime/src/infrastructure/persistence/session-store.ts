@@ -754,14 +754,17 @@ function buildToolContent(toolRecord?: Record<string, unknown> | null): string {
   throw new Error("Unsupported legacy tool record: missing model_content.");
 }
 
+export type ToolMessageView = "model" | "terminal";
+
 function projectToolMessage(
   message: Record<string, unknown>,
   toolRecord: Record<string, unknown> | undefined,
   includeIds: boolean,
+  toolView: ToolMessageView = includeIds ? "terminal" : "model",
 ): Record<string, unknown> {
   const toolCallId = message.tool_call_id;
   let projected: Record<string, unknown>;
-  if (includeIds) {
+  if (toolView === "terminal") {
     const replay = projectToolReplayFields(toolRecord, message);
     projected = {
       role: "tool",
@@ -824,6 +827,7 @@ function missingToolMessages(
   toolMap: ReadonlyMap<string, Record<string, unknown>>,
   emittedToolCallIds: Set<string>,
   includeIds: boolean,
+  toolView: ToolMessageView = includeIds ? "terminal" : "model",
 ): Record<string, unknown>[] {
   const missing: Record<string, unknown>[] = [];
   for (const toolCall of toolCalls) {
@@ -846,6 +850,7 @@ function missingToolMessages(
         { role: "tool", tool_call_id: toolCallId, id: toolRecord.id },
         toolRecord,
         includeIds,
+        toolView,
       ),
     );
     emittedToolCallIds.add(toolCallId);
@@ -860,6 +865,7 @@ export function projectMessages(
   systemPrompt: string,
   options: {
     includeIds?: boolean;
+    toolView?: ToolMessageView;
     compacted?: boolean;
     includeInternal?: boolean;
     toolMap?: ReadonlyMap<string, Record<string, unknown>>;
@@ -867,6 +873,7 @@ export function projectMessages(
   } = {},
 ): Record<string, unknown>[] {
   const includeIds = options.includeIds ?? false;
+  const toolView: ToolMessageView = options.toolView ?? (includeIds ? "terminal" : "model");
   const compacted = options.compacted ?? true;
   const includeInternal = options.includeInternal ?? false;
 
@@ -904,7 +911,7 @@ export function projectMessages(
         continue;
       }
       const record = toolCallId ? toolMap.get(String(toolCallId)) : undefined;
-      builtMessages.push(projectToolMessage(message, record, includeIds));
+      builtMessages.push(projectToolMessage(message, record, includeIds, toolView));
       if (toolCallId) {
         emittedToolCallIds.add(String(toolCallId));
       }
@@ -926,7 +933,7 @@ export function projectMessages(
           assistant.reasoning_content = message.reasoning_content;
         }
         builtMessages.push(assistant);
-        builtMessages.push(...missingToolMessages(toolCalls, toolMap, emittedToolCallIds, includeIds));
+        builtMessages.push(...missingToolMessages(toolCalls, toolMap, emittedToolCallIds, includeIds, toolView));
       } else if (message.content || typeof message.reasoning_content === "string") {
         const assistant: Record<string, unknown> = {
           role: "assistant",
@@ -1767,13 +1774,15 @@ export class JsonlSessionStore {
 
   private _projectedMessagesSync(options: {
     includeIds?: boolean;
+    toolView?: ToolMessageView;
     compacted?: boolean;
     includeInternal?: boolean;
   } = {}): Record<string, unknown>[] {
     const includeIds = options.includeIds ?? false;
+    const toolView: ToolMessageView = options.toolView ?? (includeIds ? "terminal" : "model");
     const compacted = options.compacted ?? true;
     const includeInternal = options.includeInternal ?? false;
-    const key = `${includeIds}:${compacted}:${includeInternal}`;
+    const key = `${includeIds}:${toolView}:${compacted}:${includeInternal}`;
     const sig = this._projectionCacheKeySync();
     const cached = this._projectedCaches.get(key);
     if (cached && cached[0] === sig) {
@@ -1784,6 +1793,7 @@ export class JsonlSessionStore {
     const compactions = this._loadCompactionsSync();
     const built = projectMessages(messages, toolRecords, compactions, this._systemPrompt, {
       includeIds,
+      toolView,
       compacted,
       includeInternal,
       toolMap,
@@ -2241,11 +2251,13 @@ export class JsonlSessionStore {
     end?: number | null;
     roles?: readonly string[] | null;
     includeIds?: boolean;
+    toolView?: ToolMessageView;
     compacted?: boolean;
     includeInternal?: boolean;
   } = {}): Promise<Record<string, unknown>[]> {
     let builtMessages = this._projectedMessagesSync({
       includeIds: options.includeIds ?? false,
+      toolView: options.toolView,
       compacted: options.compacted ?? true,
       includeInternal: options.includeInternal ?? false,
     });
@@ -2507,13 +2519,6 @@ function forkCut(messages: readonly Record<string, unknown>[], beforeMessageId?:
   throw new Error("Fork message not found.");
 }
 
-function compactionEnd(record: Record<string, unknown>): number {
-  const source = record.source;
-  if (!source || typeof source !== "object" || Array.isArray(source)) return 0;
-  const end = Number((source as Record<string, unknown>).message_end_index_exclusive ?? 0);
-  return Number.isFinite(end) ? Math.trunc(end) : 0;
-}
-
 export function forkSession(
   sessionDir: string | null | undefined,
   sourceId: string,
@@ -2537,9 +2542,18 @@ export function forkSession(
   }
 
   const allToolCalls = files.readJsonl(path.join(sourceBase, "tool_calls.jsonl"));
+  const retainedCompactIds = new Set<string>();
+  for (const message of retained) {
+    if (!isCompactBoundaryMessage(message)) continue;
+    const metaObj = message.meta as Record<string, unknown>;
+    const compactId = metaObj.compact_id ? String(metaObj.compact_id) : "";
+    if (compactId) {
+      retainedCompactIds.add(compactId);
+    }
+  }
   const compactions = files
     .readJsonl(path.join(sourceBase, "compactions.jsonl"))
-    .filter(record => compactionEnd(record) < cut);
+    .filter(record => Boolean(record && record.id && retainedCompactIds.has(String(record.id))));
 
   const retainedCalls = new Set<string>();
   for (const message of retained) {
@@ -2614,7 +2628,7 @@ export function forkSession(
       tool_call_count: toolCalls.length,
     });
     if (compactions.length > 0) {
-      const latest = compactions[compactions.length - 1];
+      const latest = latestCompaction(retained, compactions) ?? compactions[compactions.length - 1]!;
       forkedMeta.latest_compaction = {
         id: latest.id,
         created_at: latest.created_at,

@@ -43,6 +43,13 @@ function nonNegativeInt(value: unknown): number {
   return parsed;
 }
 
+export function positiveFiniteNumber(value: unknown): number | null {
+  if (typeof value === "boolean" || value === null || value === undefined || value === "") return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
 function readIntField(obj: Record<string, unknown>, ...names: string[]): number {
   for (const name of names) {
     const raw = obj[name];
@@ -154,12 +161,33 @@ export function buildUsageRecord(
   return record;
 }
 
+const ANCHOR_RATIO_MIN = 0.2;
+const ANCHOR_RATIO_MAX = 2.0;
+const PRE_PRUNING_RATIO_MAX = 4.0;
+
+function anchorRatio(
+  serverInputTokens: number,
+  localEstimatedInputTokens: number,
+  maxRatio: number = ANCHOR_RATIO_MAX,
+): number {
+  const ratio = serverInputTokens / localEstimatedInputTokens;
+  return Math.max(ANCHOR_RATIO_MIN, Math.min(maxRatio, ratio));
+}
+
 export function attachContextAnchor(
   usage: Record<string, unknown>,
   options: {
     contextStats: Record<string, unknown>;
     model?: string | null;
     compactGeneration?: number | null;
+    pruning?: {
+      applied: boolean;
+      rawEstimatedInputTokens: number | null;
+      activationRawEstimatedInputTokens?: number | null;
+      rawCalibratedInputTokens?: number | null;
+      prePruningRatio?: number | null;
+      latched?: boolean;
+    } | null;
   },
 ): Record<string, unknown> {
   const anchored: Record<string, unknown> = { ...(usage || {}) };
@@ -175,6 +203,79 @@ export function attachContextAnchor(
     compact_generation: generation,
     created_at: new Date().toISOString(),
   };
+
+  // Pruning-state continuity (P0-1): carry forward unpruned raw baseline and
+  // calibrated raw pressure whenever the outbound request was pruned so the
+  // next step never extrapolates unpruned dense history at a prose-only ratio.
+  const statsPruning =
+    options.contextStats?.tool_output_pruning &&
+    typeof options.contextStats.tool_output_pruning === "object" &&
+    !Array.isArray(options.contextStats.tool_output_pruning)
+      ? (options.contextStats.tool_output_pruning as Record<string, unknown>)
+      : null;
+  const pruningApplied = options.pruning
+    ? Boolean(options.pruning.applied)
+    : statsPruning?.applied === true;
+  if (pruningApplied) {
+    anchor.pruning_applied = true;
+    const rawTokens =
+      positiveInt(options.pruning?.rawEstimatedInputTokens) ??
+      positiveInt(statsPruning?.raw_estimated_input_tokens);
+    const effectiveRawTokens = rawTokens !== null ? Math.max(rawTokens, localTokens) : null;
+    if (effectiveRawTokens !== null) {
+      anchor.raw_estimated_input_tokens = effectiveRawTokens;
+    }
+    const activationRaw =
+      positiveInt(options.pruning?.activationRawEstimatedInputTokens) ??
+      positiveInt(statsPruning?.activation_raw_estimated_input_tokens) ??
+      effectiveRawTokens;
+    if (activationRaw !== null) {
+      anchor.pruning_activation_raw_tokens = activationRaw;
+    }
+
+    const serverInputTokens = positiveInt(usage?.input_tokens);
+    const predictedPruned = positiveInt(options.contextStats?.auto_compact_active_tokens);
+    const rawCalibratedBefore =
+      positiveInt(options.pruning?.rawCalibratedInputTokens) ??
+      positiveInt(statsPruning?.raw_calibrated_input_tokens) ??
+      effectiveRawTokens;
+    const rawFromAnchor =
+      statsPruning?.raw_calibrated_from_anchor === true ||
+      (statsPruning?.raw_calibrated_from_anchor !== false &&
+        positiveInt(options.pruning?.rawCalibratedInputTokens) !== null);
+
+    let rawCalibrated = rawCalibratedBefore;
+    if (rawCalibrated !== null && serverInputTokens !== null) {
+      // Fold any positive density surprise revealed by the server on the pruned
+      // outbound request (e.g. a dense new recent turn) into the unpruned estimate,
+      // without letting a lower prose-only residual erase pre-pruning dense history.
+      if (predictedPruned !== null && serverInputTokens > predictedPruned) {
+        rawCalibrated += serverInputTokens - predictedPruned;
+      }
+      if (!rawFromAnchor && effectiveRawTokens !== null && localTokens > 0) {
+        const serverRatio = serverInputTokens / localTokens;
+        if (Number.isFinite(serverRatio) && serverRatio > 1) {
+          const cappedRatio = Math.min(PRE_PRUNING_RATIO_MAX, serverRatio);
+          rawCalibrated = Math.max(rawCalibrated, Math.round(effectiveRawTokens * cappedRatio));
+        }
+      }
+      rawCalibrated = Math.max(rawCalibrated, serverInputTokens);
+    }
+    if (rawCalibrated !== null) {
+      anchor.raw_calibrated_input_tokens = rawCalibrated;
+    }
+
+    let prePruningRatio =
+      positiveFiniteNumber(options.pruning?.prePruningRatio) ??
+      positiveFiniteNumber(statsPruning?.pre_pruning_ratio);
+    if (prePruningRatio === null && rawCalibrated !== null && effectiveRawTokens !== null && effectiveRawTokens > 0) {
+      prePruningRatio = rawCalibrated / effectiveRawTokens;
+    }
+    if (prePruningRatio !== null) {
+      anchor.pre_pruning_ratio = Number(prePruningRatio.toFixed(6));
+    }
+  }
+
   if (typeof options.model === "string" && options.model.trim()) {
     anchor.model = options.model.trim();
   }
@@ -504,10 +605,14 @@ export class CompactionHandoffBuilder {
     return lines.join("\n");
   }
 
+  private static readonly ACTIVE_TRUTH_PATH_LIMIT = 40;
+
   /** Deterministic `## Active Truth & Superseded Artifacts` extract: carries
-   * forward still-valid entries from any prior handoff, skips failed tool
-   * calls, scans both projected `tool_calls` and raw `meta.tool_calls` with
-   * normalized paths, and merges latest mutations per file path. */
+   * forward still-valid entries from any prior handoff, skips failed or
+   * unexecuted tool calls, scans both projected `tool_calls` and raw
+   * `meta.tool_calls` with normalized paths, evicts stale freeform entries for
+   * newly mutated paths, merges latest mutations per file path, and caps path
+   * lists so multi-round handoffs stay bounded. */
   static activeTruthLines(
     messages: readonly Record<string, unknown>[],
     toolRecords: readonly Record<string, unknown>[],
@@ -519,6 +624,19 @@ export class CompactionHandoffBuilder {
         records.set(String(record.id), record);
       }
     }
+    const missingToolCallIds = new Set<string>();
+    for (const message of messages) {
+      if (
+        message &&
+        typeof message === "object" &&
+        message.role === "tool" &&
+        message.tool_call_id &&
+        message.content === MISSING_TOOL_RESULT_CONTENT
+      ) {
+        missingToolCallIds.add(String(message.tool_call_id));
+      }
+    }
+
     const prior = CompactionHandoffBuilder.extractPreviousActiveTruth(previousHandoff);
     const mutations: Array<{ path: string; name: string }> = [];
     for (const message of messages) {
@@ -562,6 +680,9 @@ export class CompactionHandoffBuilder {
 
       for (const call of combinedCalls) {
         const toolRecord = records.get(call.id);
+        // Interrupted/unexecuted tool calls have no record in `tool_calls.jsonl`
+        // (and/or a synthesized MISSING_TOOL_RESULT_CONTENT row): never mark them ACTIVE.
+        if ((records.size > 0 && !toolRecord) || missingToolCallIds.has(call.id)) continue;
         if (CompactionHandoffBuilder.isFailedToolRecord(toolRecord)) continue;
         const name = call.name || String(toolRecord?.name || "");
         if (name !== "write_file" && name !== "edit_file") continue;
@@ -592,15 +713,29 @@ export class CompactionHandoffBuilder {
 
     const latest = new Map<string, string>(prior.latest);
     const overwritten = new Set<string>(prior.overwritten);
+    const currentMutatedPaths = new Set<string>();
     for (const mutation of mutations) {
-      if (mutation.name === "write_file") overwritten.add(mutation.path);
+      currentMutatedPaths.add(mutation.path);
+      if (mutation.name === "write_file") {
+        // Refresh insertion order so recency-based capping keeps newly overwritten paths.
+        overwritten.delete(mutation.path);
+        overwritten.add(mutation.path);
+      }
+      latest.delete(mutation.path);
       latest.set(mutation.path, mutation.name);
     }
+
+    // Evict any carried-forward freeform ACTIVE entry whose referenced path matches
+    // a path newly mutated/overwritten in the current round so stale descriptions
+    // never contradict newly recorded mutations for the same file.
+    const keptFreeformActive = prior.freeformActive.filter(
+      entry => !CompactionHandoffBuilder.freeformEntryMatchesPaths(entry, currentMutatedPaths),
+    );
 
     const lines = ["## Active Truth & Superseded Artifacts"];
     if (
       latest.size === 0 &&
-      prior.freeformActive.length === 0 &&
+      keptFreeformActive.length === 0 &&
       overwritten.size === 0 &&
       prior.freeformSuperseded.length === 0
     ) {
@@ -611,12 +746,23 @@ export class CompactionHandoffBuilder {
       return lines;
     }
 
+    const limit = CompactionHandoffBuilder.ACTIVE_TRUTH_PATH_LIMIT;
+    const allLatest = [...latest.entries()];
+    const omittedLatest = Math.max(0, allLatest.length - limit);
+    const keptLatest = omittedLatest > 0 ? allLatest.slice(-limit) : allLatest;
+
+    const allOverwritten = [...overwritten];
+    const omittedOverwritten = Math.max(0, allOverwritten.length - limit);
+    const keptOverwritten = omittedOverwritten > 0 ? allOverwritten.slice(-limit) : allOverwritten;
+
     const activeEntries = [
-      ...[...latest.entries()].map(([filePath, name]) => `- ${filePath} (latest mutation: ${name})`),
-      ...prior.freeformActive.map(entry => `- ${entry}`),
+      ...keptLatest.map(([filePath, name]) => `- ${filePath} (latest mutation: ${name})`),
+      ...(omittedLatest > 0 ? [`- [${omittedLatest} earlier active paths omitted]`] : []),
+      ...keptFreeformActive.map(entry => `- ${entry}`),
     ];
     const supersededEntries = [
-      ...[...overwritten].map(filePath => `- versions of ${filePath} written before the latest write_file`),
+      ...keptOverwritten.map(filePath => `- versions of ${filePath} written before the latest write_file`),
+      ...(omittedOverwritten > 0 ? [`- [${omittedOverwritten} earlier superseded paths omitted]`] : []),
       ...prior.freeformSuperseded.map(entry => `- ${entry}`),
     ];
 
@@ -627,6 +773,136 @@ export class CompactionHandoffBuilder {
       ...(supersededEntries.length > 0 ? supersededEntries : ["- None recorded."]),
     );
     return lines;
+  }
+
+  private static parseActiveTruthHeader(
+    rawLine: string,
+  ): { section: "active" | "superseded"; inline: string } | null {
+    const line = rawLine.trim();
+    if (!line) return null;
+
+    // 1. Markdown subsection headings: `### ACTIVE`, `### SUPERSEDED / DO NOT USE`, etc.
+    const mdHeading = line.match(/^#{3,6}\s+(.+)$/);
+    if (mdHeading) {
+      const body = mdHeading[1]!.trim();
+      const match = body.match(
+        /^(?:\*{1,2}|_{1,2}|["'`])?(SUPERSEDED(?:\s*\/\s*DO NOT USE|\s+(?:FILES|ARTIFACTS))?|ACTIVE(?:\s+(?:FILES|ARTIFACTS))?)(?:(?:\*{1,2}|_{1,2}|["'`])?(?:\s*\([^)]*\))?\s*$|:(?:\*{1,2}|_{1,2}|["'`])?\s*(.*)$|(?:\*{1,2}|_{1,2}|["'`])?(?:\s*\([^)]*\))?\s*:\s*(.*)$)/i,
+      );
+      if (match) {
+        const kind = match[1]!.toUpperCase().startsWith("SUPERSEDED") ? "superseded" : "active";
+        const inline = ((match[2] ?? match[3]) ?? "").trim();
+        return { section: kind, inline };
+      }
+      return null;
+    }
+
+    // 2. Bullet lines: NEVER switch sections on ordinary bullet sentences like
+    //    `- Superseded the old parser with v2...` or `- Active config...`.
+    //    Only allow unindented explicit ALL-CAPS subsection labels ending in `:`
+    //    (e.g. `- **ACTIVE**:` or `- "SUPERSEDED / DO NOT USE": ...`).
+    if (/^[-*•]\s+/.test(line)) {
+      if (/^\s{2,}/.test(rawLine)) return null;
+      const afterBullet = line.replace(/^[-*•]\s+/, "");
+      const bulletLabel = afterBullet.match(
+        /^(?:\*{1,2}|_{1,2}|["'`])?(SUPERSEDED(?:\s*\/\s*DO NOT USE)?|ACTIVE)(?::(?:\*{1,2}|_{1,2}|["'`])?|(?:\*{1,2}|_{1,2}|["'`])?(?:\s*\([^)]*\))?\s*:)\s*(.*)$/,
+      );
+      if (!bulletLabel) return null;
+      const kind = bulletLabel[1]!.startsWith("SUPERSEDED") ? "superseded" : "active";
+      return { section: kind, inline: (bulletLabel[2] ?? "").trim() };
+    }
+
+    // 3. Non-bullet label lines: `ACTIVE`, `ACTIVE:...`, `**ACTIVE**:...`,
+    //    `**ACTIVE:** ...`, `SUPERSEDED / DO NOT USE:...`, etc.
+    const plainLabel = line.match(
+      /^(?:\*{1,2}|_{1,2}|["'`])?(SUPERSEDED(?:\s*\/\s*DO NOT USE)?|ACTIVE)(?:(?:\*{1,2}|_{1,2}|["'`])?(?:\s*\([^)]*\))?\s*$|:(?:\*{1,2}|_{1,2}|["'`])?\s*(.*)$|(?:\*{1,2}|_{1,2}|["'`])?(?:\s*\([^)]*\))?\s*:\s*(.*)$)/i,
+    );
+    if (plainLabel) {
+      const kind = plainLabel[1]!.toUpperCase().startsWith("SUPERSEDED") ? "superseded" : "active";
+      const inline = ((plainLabel[2] ?? plainLabel[3]) ?? "").trim();
+      return { section: kind, inline };
+    }
+    return null;
+  }
+
+  private static isBoilerplateActiveTruthInline(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return true;
+    if (trimmed.endsWith(":")) return true;
+    if (/^[\(\[]?\s*(?:none(?:\s+(?:recorded|yet|found|applicable))?|n\/a)\s*[\)\]]?\.?$/i.test(trimmed)) {
+      return true;
+    }
+    if (/^no\s+(?:authoritative|active|superseded|replaced)\b/i.test(trimmed)) {
+      return true;
+    }
+    if (
+      /^(?:files\s+(?:currently|that\s+are(?:\s+currently)?)\s+authoritative\s+on\s+disk|replaced\s+content\s+that\s+must\s+not\s+be\s+cited|files,\s+old\s+versions,\s+and\s+falsified\s+hypotheses)\b/i.test(
+        trimmed,
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private static cleanPathToken(raw: string): string {
+    let token = raw.trim();
+    token = token.replace(/^[`"'*_(<\[]+/, "").replace(/[`"'*_)>\].,;:!?]+$/, "");
+    token = token.replace(/:\d+(?:[:\-]\d+)*$/, "");
+    return CompactionHandoffBuilder.normalizeArtifactPath(token);
+  }
+
+  private static looksLikeFilePath(rawToken: string): boolean {
+    const stripped = rawToken
+      .trim()
+      .replace(/^[`"'*_(<\[]+/, "")
+      .replace(/[`"'*_)>\].,;:!?]+$/, "")
+      .replace(/:\d+(?:[:\-]\d+)*$/, "");
+    if (!stripped) return false;
+    return stripped.includes("/") || stripped.includes("\\") || /^[^\s/\\]+\.[A-Za-z0-9]{1,10}$/.test(stripped);
+  }
+
+  private static freeformEntryMatchesPaths(entry: string, targetPaths: ReadonlySet<string>): boolean {
+    if (targetPaths.size === 0) return false;
+    const trimmed = entry.trim();
+    if (!trimmed) return false;
+
+    const leadingLink = trimmed.match(/^\[[^\]]*\]\(([^)\s]+)\)/);
+    if (leadingLink) {
+      const norm = CompactionHandoffBuilder.cleanPathToken(leadingLink[1]!);
+      return Boolean(norm && targetPaths.has(norm));
+    }
+
+    const leadingCode = trimmed.match(/^`([^`\n]+)`/);
+    if (leadingCode) {
+      const norm = CompactionHandoffBuilder.cleanPathToken(leadingCode[1]!);
+      if (norm) {
+        if (targetPaths.has(norm)) return true;
+        if (CompactionHandoffBuilder.looksLikeFilePath(leadingCode[1]!)) return false;
+      }
+    }
+
+    const leadingTokenMatch = trimmed.match(/^([^\s(,;—–]+)/);
+    if (leadingTokenMatch) {
+      const rawLeading = leadingTokenMatch[1]!;
+      const norm = CompactionHandoffBuilder.cleanPathToken(rawLeading);
+      if (norm && targetPaths.has(norm)) return true;
+      if (CompactionHandoffBuilder.looksLikeFilePath(rawLeading)) return false;
+    }
+
+    for (const m of trimmed.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+      const norm = CompactionHandoffBuilder.cleanPathToken(m[1]!);
+      if (norm && targetPaths.has(norm)) return true;
+    }
+    for (const m of trimmed.matchAll(/`([^`\n]+)`/g)) {
+      const norm = CompactionHandoffBuilder.cleanPathToken(m[1]!);
+      if (norm && targetPaths.has(norm)) return true;
+    }
+    for (const token of trimmed.split(/\s+/)) {
+      if (!CompactionHandoffBuilder.looksLikeFilePath(token)) continue;
+      const norm = CompactionHandoffBuilder.cleanPathToken(token);
+      if (norm && targetPaths.has(norm)) return true;
+    }
+    return false;
   }
 
   private static extractPreviousActiveTruth(previousHandoff: string): {
@@ -659,41 +935,52 @@ export class CompactionHandoffBuilder {
     const seenFreeActive = new Set<string>();
     const seenFreeSuperseded = new Set<string>();
     const pathRe = /^(.+?)(?:\s*\(latest mutation:\s*(write_file|edit_file)\))?\s*$/;
-    for (const rawLine of block.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || line === "[excerpt_truncated]") continue;
-      const headingProbe = line.replace(/^[#*\-\s]+/, "");
-      if (/^SUPERSEDED(?:\s*\/\s*DO NOT USE)?\b/i.test(headingProbe)) {
-        section = "superseded";
-        continue;
-      }
-      if (/^ACTIVE\b/i.test(headingProbe)) {
-        section = "active";
-        continue;
-      }
-      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
-      if (!bulletMatch) continue;
-      const item = bulletMatch[1]!.trim();
-      if (!item || /^none(?:\s+recorded)?\.?$/i.test(item)) continue;
-      if (section === "active") {
+    const omittedNoteRe = /^\[\d+\s+earlier\s+(?:active|superseded)\s+paths?\s+omitted\b/i;
+
+    const recordItem = (targetSection: "active" | "superseded", rawItem: string): void => {
+      const item = rawItem.trim().replace(/^[-*•]\s+/, "").trim();
+      if (!item || /^none(?:\s+recorded)?\.?$/i.test(item) || omittedNoteRe.test(item)) return;
+      if (targetSection === "active") {
         const det = item.match(pathRe);
         if (det && det[2]) {
           const norm = CompactionHandoffBuilder.normalizeArtifactPath(det[1]!);
-          if (norm) latest.set(norm, det[2]!);
+          if (norm) {
+            latest.delete(norm);
+            latest.set(norm, det[2]!);
+          }
         } else if (!seenFreeActive.has(item) && freeformActive.length < 30) {
           seenFreeActive.add(item);
           freeformActive.push(item);
         }
-      } else if (section === "superseded") {
+      } else {
         const det = item.match(/^versions of\s+(.+?)\s+written before the latest write_file\s*$/);
         if (det) {
           const norm = CompactionHandoffBuilder.normalizeArtifactPath(det[1]!);
-          if (norm) overwritten.add(norm);
+          if (norm) {
+            overwritten.delete(norm);
+            overwritten.add(norm);
+          }
         } else if (!seenFreeSuperseded.has(item) && freeformSuperseded.length < 30) {
           seenFreeSuperseded.add(item);
           freeformSuperseded.push(item);
         }
       }
+    };
+
+    for (const rawLine of block.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || line === "[excerpt_truncated]") continue;
+      const header = CompactionHandoffBuilder.parseActiveTruthHeader(rawLine);
+      if (header) {
+        section = header.section;
+        if (header.inline && !CompactionHandoffBuilder.isBoilerplateActiveTruthInline(header.inline)) {
+          recordItem(section, header.inline);
+        }
+        continue;
+      }
+      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+      if (!bulletMatch || section === "none") continue;
+      recordItem(section, bulletMatch[1]!);
     }
     // A truncated prior excerpt can leave a bare path that is already tracked
     // as a deterministic entry; keep it out of the freeform list.
@@ -1788,14 +2075,6 @@ export class CompactionService {
   }
 }
 
-const ANCHOR_RATIO_MIN = 0.2;
-const ANCHOR_RATIO_MAX = 2.0;
-
-function anchorRatio(serverInputTokens: number, localEstimatedInputTokens: number): number {
-  const ratio = serverInputTokens / localEstimatedInputTokens;
-  return Math.max(ANCHOR_RATIO_MIN, Math.min(ANCHOR_RATIO_MAX, ratio));
-}
-
 export interface ContextBuildResult {
   readonly messages: Record<string, unknown>[];
   readonly stats: Record<string, unknown>;
@@ -2003,6 +2282,7 @@ export class ContextManager {
     estimate: ContextEstimate,
     contextWindowTokens: number,
     triggerTokens?: number | null,
+    options?: { forceTrigger?: boolean },
   ): { messages: Record<string, unknown>[]; folded: number; charsSaved: number } | null {
     const cfg = this.toolOutputPruning;
     if (!cfg.enabled) return null;
@@ -2018,7 +2298,10 @@ export class ContextManager {
       typeof triggerTokens === "number" && Number.isFinite(triggerTokens)
         ? triggerTokens
         : estimate?.estimated_input_tokens;
-    if (typeof pressure !== "number" || !Number.isFinite(pressure) || pressure < softThreshold) {
+    if (
+      !options?.forceTrigger &&
+      (typeof pressure !== "number" || !Number.isFinite(pressure) || pressure < softThreshold)
+    ) {
       return null;
     }
 
@@ -2102,6 +2385,7 @@ export class ContextManager {
       allowRescue?: boolean;
       includeSkillCatalog?: boolean;
       includeIds?: boolean;
+      toolView?: "model" | "terminal";
       toolSchemas?: readonly Record<string, unknown>[] | null;
       deliveryWake?: boolean;
     },
@@ -2111,6 +2395,7 @@ export class ContextManager {
       persistedMessages = await session.getMessagesSlice({
         includeInternal: true,
         includeIds: options?.includeIds ?? false,
+        toolView: options?.toolView ?? "model",
       });
     } catch (exc) {
       const err = exc as Error;
@@ -2180,22 +2465,36 @@ export class ContextManager {
     const contextWindowTokens = budget.resolvedContextWindowTokens();
 
     // Load usage anchor + compact generation once so pruning triggers on the
-    // server-calibrated active token estimate (when a valid anchor exists) and
-    // post-pruning pressure preserves calibration instead of falling back to
-    // uncalibrated local tokens when pruning drops below a pre-pruning anchor.
+    // server-calibrated active token estimate (when a valid anchor exists),
+    // stays latched ON within the current compact_generation while raw local
+    // tokens remain at/above the activation baseline (eliminating ON/OFF
+    // oscillation across heterogeneous-density turns), and preserves calibration
+    // on post-pruning and OFF steps.
     const compactGeneration = await this.getCompactGeneration(session);
     const usage = await this.getLatestAssistantSamplingUsage(session);
-    const rawAutoCompactStatus = this.computeTokenPressureStatus({
+    const rawPressure = this.computeTokenPressure({
       usage,
       compactGeneration,
       model: session.model,
       estimate: finalEstimate,
     });
+    const rawAutoCompactStatus = rawPressure.status;
+    const rawAnchor = rawPressure.anchor;
+
+    const activationBaseline =
+      rawAnchor.usable && rawAnchor.pruning_applied
+        ? ((rawAnchor.pruning_activation_raw_tokens as number | null) ??
+          (rawAnchor.raw_estimated_input_tokens as number | null))
+        : null;
+    const pruningLatched = Boolean(
+      activationBaseline !== null && finalEstimate.estimated_input_tokens >= activationBaseline,
+    );
 
     // Soft tool-output pruning (view-only) shrinks the outbound request when
-    // calibrated active tokens cross the soft threshold. Pass unstripped
-    // `messages` so synthetic `_rind_meta` kinds are visible to real-user turn
-    // detection, then strip internal `_` fields on the outbound model view.
+    // calibrated active tokens cross the soft threshold or pruning is latched ON
+    // for this compact_generation. Pass unstripped `messages` so synthetic
+    // `_rind_meta` kinds are visible to real-user turn detection, then strip
+    // internal `_` fields on the outbound model view.
     let modelMessages = finalMessages;
     let effectiveEstimate = finalEstimate;
     let autoCompactStatus = rawAutoCompactStatus;
@@ -2204,6 +2503,7 @@ export class ContextManager {
       finalEstimate,
       contextWindowTokens,
       Number(rawAutoCompactStatus.auto_compact_active_tokens),
+      { forceTrigger: pruningLatched },
     );
     if (pruned) {
       modelMessages = pruned.messages.map(m => stripInternalMessageFields(m));
@@ -2244,8 +2544,26 @@ export class ContextManager {
       ...skillStats,
     };
     if (pruned) {
+      const rawCalibratedTokens = Number(rawAutoCompactStatus.auto_compact_active_tokens);
+      const rawCalibratedFromAnchor = Boolean(rawAutoCompactStatus.auto_compact_anchor_usable);
+      const nextActivationRaw = activationBaseline ?? finalEstimate.estimated_input_tokens;
+      let prePruningRatio: number | null = null;
+      if (rawAnchor.usable && !rawAnchor.pruning_applied) {
+        const anchorServer = positiveInt(rawAnchor.server_input_tokens);
+        const anchorLocal = positiveInt(rawAnchor.local_estimated_input_tokens);
+        if (anchorServer !== null && anchorLocal !== null) {
+          prePruningRatio = Number((anchorServer / anchorLocal).toFixed(6));
+        }
+      } else if (rawAnchor.usable && rawAnchor.pruning_applied) {
+        prePruningRatio = positiveFiniteNumber(rawAnchor.pre_pruning_ratio);
+      }
+      if (prePruningRatio === null && rawCalibratedFromAnchor && finalEstimate.estimated_input_tokens > 0) {
+        prePruningRatio = Number((rawCalibratedTokens / finalEstimate.estimated_input_tokens).toFixed(6));
+      }
+
       stats.tool_output_pruning = {
         applied: true,
+        latched: pruningLatched,
         folded_messages: pruned.folded,
         chars_saved: pruned.charsSaved,
         soft_threshold_tokens: Math.max(
@@ -2256,6 +2574,10 @@ export class ContextManager {
         ),
         raw_estimated_input_tokens: finalEstimate.estimated_input_tokens,
         pruned_estimated_input_tokens: effectiveEstimate.estimated_input_tokens,
+        activation_raw_estimated_input_tokens: nextActivationRaw,
+        raw_calibrated_input_tokens: rawCalibratedTokens,
+        raw_calibrated_from_anchor: rawCalibratedFromAnchor,
+        ...(prePruningRatio !== null ? { pre_pruning_ratio: prePruningRatio } : {}),
       };
     }
 
@@ -2371,6 +2693,17 @@ export class ContextManager {
     rawEstimateTokens?: number;
     pruningApplied?: boolean;
   }): Record<string, unknown> {
+    return this.computeTokenPressure(options).status;
+  }
+
+  private computeTokenPressure(options: {
+    usage: Record<string, unknown>;
+    compactGeneration: number;
+    model?: string | null;
+    estimate: ContextEstimate;
+    rawEstimateTokens?: number;
+    pruningApplied?: boolean;
+  }): { status: Record<string, unknown>; anchor: Record<string, unknown> } {
     const budget = this._estimator.budget;
     const currentTokens = options.estimate.estimated_input_tokens;
     const anchor = this.resolveUsageAnchor({
@@ -2390,9 +2723,9 @@ export class ContextManager {
       const anchorServer = anchor.server_input_tokens as number;
       if (anchor.pruning_scaled) {
         // Pruning shrank the outbound view below the anchor's local estimate
-        // while raw unpruned tokens remained >= anchorLocal; preserve the
-        // server calibration ratio proportionally rather than falling back to
-        // uncalibrated local tokens.
+        // while raw unpruned tokens remained >= the anchor baseline; preserve
+        // the server calibration ratio proportionally rather than falling back
+        // to uncalibrated local tokens.
         localDelta = currentTokens - anchorLocal;
         activeTokens =
           currentTokens > 0
@@ -2402,6 +2735,36 @@ export class ContextManager {
         localDelta = Math.max(0, currentTokens - anchorLocal);
         const ratio = anchorRatio(anchorServer, anchorLocal);
         activeTokens = anchorServer + Math.trunc(localDelta * ratio);
+        if (!options.pruningApplied && anchor.pruning_applied) {
+          // Evaluating an unpruned view against a pruned-request anchor: do not
+          // let a prose-only residual ratio (or clamped 2.0x ratio over a large
+          // pruned gap) underestimate the real server tokens of unpruned history.
+          const anchorRawLocal = anchor.raw_estimated_input_tokens as number | null;
+          const anchorRawCalibrated = anchor.raw_calibrated_input_tokens as number | null;
+          const anchorPrePruningRatio = anchor.pre_pruning_ratio as number | null;
+          const residualRatio = anchorRatio(anchorServer, anchorLocal, PRE_PRUNING_RATIO_MAX);
+          let fromRaw: number | null = null;
+          if (anchorRawLocal !== null && anchorRawCalibrated !== null) {
+            if (currentTokens >= anchorRawLocal) {
+              const rawDelta = currentTokens - anchorRawLocal;
+              fromRaw = anchorRawCalibrated + Math.trunc(rawDelta * residualRatio);
+            } else {
+              fromRaw =
+                currentTokens > 0
+                  ? Math.max(1, Math.round(anchorRawCalibrated * (currentTokens / anchorRawLocal)))
+                  : 0;
+            }
+          } else if (anchorPrePruningRatio !== null && currentTokens > 0) {
+            fromRaw = Math.max(
+              1,
+              Math.round(currentTokens * Math.min(PRE_PRUNING_RATIO_MAX, anchorPrePruningRatio)),
+            );
+          }
+          if (fromRaw !== null && fromRaw > activeTokens) {
+            activeTokens = fromRaw;
+            localDelta = anchorRawLocal !== null ? currentTokens - anchorRawLocal : localDelta;
+          }
+        }
       }
       tokenSource = "assistant_usage_plus_local_delta";
     }
@@ -2409,19 +2772,22 @@ export class ContextManager {
     const limit = budget.resolvedAutoCompactTokenLimit();
     const reached = Boolean(budget.auto_compact_enabled && activeTokens >= limit);
     return {
-      auto_compact_enabled: Boolean(budget.auto_compact_enabled),
-      auto_compact_token_limit_reached: reached,
-      auto_compact_active_tokens: activeTokens,
-      auto_compact_token_source: tokenSource,
-      auto_compact_compact_generation: options.compactGeneration,
-      auto_compact_anchor_usable: Boolean(anchor.usable),
-      auto_compact_anchor_fallback_reason: anchor.fallback_reason,
-      auto_compact_anchor_input_tokens: anchor.server_input_tokens,
-      auto_compact_anchor_local_estimated_input_tokens: anchor.local_estimated_input_tokens,
-      auto_compact_anchor_compact_generation: anchor.compact_generation,
-      auto_compact_anchor_model: anchor.model,
-      auto_compact_anchor_model_status: anchor.model_status,
-      auto_compact_local_delta_tokens: localDelta,
+      anchor,
+      status: {
+        auto_compact_enabled: Boolean(budget.auto_compact_enabled),
+        auto_compact_token_limit_reached: reached,
+        auto_compact_active_tokens: activeTokens,
+        auto_compact_token_source: tokenSource,
+        auto_compact_compact_generation: options.compactGeneration,
+        auto_compact_anchor_usable: Boolean(anchor.usable),
+        auto_compact_anchor_fallback_reason: anchor.fallback_reason,
+        auto_compact_anchor_input_tokens: anchor.server_input_tokens,
+        auto_compact_anchor_local_estimated_input_tokens: anchor.local_estimated_input_tokens,
+        auto_compact_anchor_compact_generation: anchor.compact_generation,
+        auto_compact_anchor_model: anchor.model,
+        auto_compact_anchor_model_status: anchor.model_status,
+        auto_compact_local_delta_tokens: localDelta,
+      },
     };
   }
 
@@ -2456,6 +2822,11 @@ export class ContextManager {
     const result: Record<string, unknown> = {
       usable: false,
       pruning_scaled: false,
+      pruning_applied: false,
+      raw_estimated_input_tokens: null,
+      pruning_activation_raw_tokens: null,
+      raw_calibrated_input_tokens: null,
+      pre_pruning_ratio: null,
       fallback_reason: null,
       server_input_tokens: null,
       local_estimated_input_tokens: null,
@@ -2488,11 +2859,25 @@ export class ContextManager {
     const anchorGeneration = positiveInt(anchor.compact_generation);
     const anchorModel = typeof anchor.model === "string" && anchor.model.trim() ? anchor.model.trim() : null;
     const currentModel = typeof options.model === "string" && options.model.trim() ? options.model.trim() : null;
+    const anchorPruningApplied = anchor.pruning_applied === true;
+    const anchorRawLocal = positiveInt(anchor.raw_estimated_input_tokens);
+    const anchorActivationRaw =
+      positiveInt(anchor.pruning_activation_raw_tokens) ?? anchorRawLocal;
+    const anchorPrePruningRatio = positiveFiniteNumber(anchor.pre_pruning_ratio);
+    let anchorRawCalibrated = positiveInt(anchor.raw_calibrated_input_tokens);
+    if (anchorRawCalibrated === null && anchorRawLocal !== null && anchorPrePruningRatio !== null) {
+      anchorRawCalibrated = Math.max(1, Math.round(anchorRawLocal * anchorPrePruningRatio));
+    }
 
     result.server_input_tokens = serverInputTokens;
     result.local_estimated_input_tokens = localEstimate;
     result.compact_generation = anchorGeneration;
     result.model = anchorModel;
+    result.pruning_applied = anchorPruningApplied;
+    result.raw_estimated_input_tokens = anchorRawLocal;
+    result.pruning_activation_raw_tokens = anchorActivationRaw;
+    result.raw_calibrated_input_tokens = anchorRawCalibrated;
+    result.pre_pruning_ratio = anchorPrePruningRatio;
 
     if (localEstimate === null) {
       result.fallback_reason = "invalid_anchor_local_estimate";
@@ -2503,11 +2888,13 @@ export class ContextManager {
       return result;
     }
     if (options.currentTokens < localEstimate) {
+      const rawFloor =
+        anchorPruningApplied && anchorRawLocal !== null ? anchorRawLocal : localEstimate;
       if (
         options.pruningApplied &&
         typeof options.rawTokens === "number" &&
         Number.isFinite(options.rawTokens) &&
-        options.rawTokens >= localEstimate
+        options.rawTokens >= rawFloor
       ) {
         result.pruning_scaled = true;
       } else {

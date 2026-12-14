@@ -1118,6 +1118,7 @@ export class TurnRunner {
       transientSystemMessages,
       includeSkillCatalog: false,
       includeIds: true,
+      toolView: "model",
     });
     const record = await this.compactionService.compactAsync(
       session,
@@ -1251,6 +1252,7 @@ export class TurnRunner {
       includeSkillCatalog?: boolean;
       turnId?: string;
       includeIds?: boolean;
+      toolView?: "model" | "terminal";
       deliveryWake?: boolean;
     },
   ): Promise<ContextBuildResult> {
@@ -1261,6 +1263,7 @@ export class TurnRunner {
       allowRescue: options?.allowRescue ?? false,
       includeSkillCatalog,
       includeIds: options?.includeIds ?? false,
+      toolView: options?.toolView ?? "model",
       toolSchemas,
       deliveryWake: options?.deliveryWake ?? false,
     });
