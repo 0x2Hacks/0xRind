@@ -12,6 +12,43 @@ import {
   resolveProjectDocPath,
   resolveUserDocPath,
 } from "../dist/index.js";
+import { isObserveEvent } from "../dist/server/protocol.js";
+import { configureFixtureHome, startQuestionFixtureProvider } from "./helpers/fixture-provider.mjs";
+
+// Lifecycle events (turn started/ended, question asked/answered, ...) describe a
+// session rather than stream its content, so they reach every client even when it
+// is not subscribed: the shared Runtime builds its session list from them, and a
+// session woken without a window (team delivery, queued follow-up, continuation
+// after a worker restart) is never subscribed. Content stays subscription-gated.
+function eventsFor(client, sessionId) {
+  return client.sent.filter(m => m.kind === "event" && m.event?.session_id === sessionId);
+}
+
+function contentEventsFor(client, sessionId) {
+  return eventsFor(client, sessionId).filter(m => !isObserveEvent(m.event));
+}
+
+function lifecycleEventsFor(client, sessionId) {
+  return eventsFor(client, sessionId).filter(m => isObserveEvent(m.event));
+}
+
+// background_wait_changed is published by a separate pump after the turn ends, so
+// tests assert it by presence rather than by position.
+function turnLifecycleTypesFor(client, sessionId) {
+  return lifecycleEventsFor(client, sessionId)
+    .filter(m => m.event.type !== "background_wait_changed")
+    .map(m => m.event.type);
+}
+
+async function waitForEvent(client, predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const hit = client.sent.find(predicate);
+    if (hit) return hit;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  throw new Error("Timed out waiting for expected event");
+}
 
 async function startFixtureProvider() {
   const seenRequests = [];
@@ -67,42 +104,6 @@ async function startFixtureProvider() {
       await new Promise(resolve => server.close(resolve));
     },
   };
-}
-
-async function configureFixtureHome(rindHome, baseUrl) {
-  await writeFile(
-    path.join(rindHome, "settings.json"),
-    JSON.stringify({ provider: "custom-gw", model: "fixture-fast", reasoningEffort: "low" }),
-    "utf8",
-  );
-  await writeFile(
-    path.join(rindHome, "auth.json"),
-    JSON.stringify({ "custom-gw": { type: "api_key", key: "test-key" } }),
-    "utf8",
-  );
-  await writeFile(
-    path.join(rindHome, "providers.json"),
-    JSON.stringify({
-      providers: {
-        "custom-gw": {
-          name: "Custom Gateway",
-          api: "openai-chat",
-          baseUrl,
-          models: {
-            "fixture-fast": {
-              contextWindow: 128000,
-              reasoningEfforts: ["low", "medium", "high"],
-            },
-            "fixture-pro": {
-              contextWindow: 256000,
-              reasoningEfforts: ["low", "medium", "high"],
-            },
-          },
-        },
-      },
-    }),
-    "utf8",
-  );
 }
 
 function createMemoryClient(worker, options = {}) {
@@ -368,30 +369,20 @@ test("Multi-subscriber session/subscribe, session/unsubscribe, and session/repla
   const created = await clientA.rpc("session/create", { workspace_root: workspace });
   const sessionId = created.result.session_id;
 
-  // Prompt 1 before clientB subscribes -> clientA receives events, clientB receives none
+  // Prompt 1 before clientB subscribes -> clientA receives every event, clientB
+  // receives none of the content. (A prompt's turn events travel only to the
+  // client that sent it; fan-out to other clients happens for turns the worker
+  // runs on its own, like the delivery below.)
   await clientA.rpc("session/prompt", { session_id: sessionId, input: "Turn one" });
   assert.ok(
     clientA.sent.some(m => m.kind === "event" && m.event?.session_id === sessionId),
   );
-  assert.equal(
-    clientB.sent.some(m => m.kind === "event" && m.event?.session_id === sessionId),
-    false,
-  );
+  assert.equal(contentEventsFor(clientB, sessionId).length, 0);
 
   // clientB subscribes to sessionId -> receives live fanout events when background delivery runs on worker
   const subRes = await clientB.rpc("session/subscribe", { session_id: sessionId });
   assert.equal(subRes.result.ok, true);
   assert.deepEqual(subRes.result.subscribed, [sessionId]);
-
-  async function waitForEvent(clientObj, predicate, timeoutMs = 5000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const hit = clientObj.sent.find(predicate);
-      if (hit) return hit;
-      await new Promise(resolve => setTimeout(resolve, 15));
-    }
-    throw new Error("Timed out waiting for expected event");
-  }
 
   clientA.sent.length = 0;
   clientB.sent.length = 0;
@@ -411,7 +402,9 @@ test("Multi-subscriber session/subscribe, session/unsubscribe, and session/repla
   assert.ok(bEventTypes.includes("assistant_message_completed"));
   assert.ok(bEventTypes.includes("turn_completed"));
 
-  // clientB unsubscribes -> receives zero events when Turn three delivery runs, while clientA still receives them
+  // clientB unsubscribes -> receives zero content events when Turn three delivery
+  // runs, while clientA still receives them. Lifecycle events still arrive: the
+  // shared Runtime needs them to show that the session is working again.
   const unsubRes = await clientB.rpc("session/unsubscribe", { session_id: sessionId });
   assert.equal(unsubRes.result.ok, true);
   assert.deepEqual(unsubRes.result.subscribed, []);
@@ -427,9 +420,17 @@ test("Multi-subscriber session/subscribe, session/unsubscribe, and session/repla
     clientA,
     m => m.kind === "event" && m.event?.session_id === sessionId && m.event?.type === "turn_completed",
   );
+  await waitForEvent(
+    clientB,
+    m => m.kind === "event" && m.event?.session_id === sessionId && m.event?.type === "turn_completed",
+  );
   assert.equal(
-    clientB.sent.some(m => m.kind === "event" && m.event?.session_id === sessionId),
-    false,
+    contentEventsFor(clientB, sessionId).length,
+    0,
+  );
+  assert.deepEqual(
+    turnLifecycleTypesFor(clientB, sessionId),
+    ["turn_started", "turn_completed"],
   );
 
   // session/replay: tail windowing, start/end slicing, and validation
@@ -474,6 +475,108 @@ test("Multi-subscriber session/subscribe, session/unsubscribe, and session/repla
   });
   assert.deepEqual(pageAtEnd.result.events, []);
   assert.equal(pageAtEnd.result.cursor, totalCursor);
+});
+
+test("A delivered turn that asks a question reaches a client that never subscribed: lifecycle events only", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-srv-unsubscribed-question-"));
+  const rindHome = path.join(tmp, "home");
+  const sessionsDir = path.join(tmp, "sessions");
+  const workspace = path.join(tmp, "workspace");
+  await mkdir(rindHome, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const prevHome = process.env.RIND_HOME;
+  process.env.RIND_HOME = rindHome;
+  const fixture = await startQuestionFixtureProvider({ questionAtRequest: 2 });
+  await configureFixtureHome(rindHome, fixture.baseUrl);
+
+  const worker = new RuntimeWorker({
+    workspaceRoot: workspace,
+    sessionDir: sessionsDir,
+  });
+  const owner = createMemoryClient(worker);
+  const host = createMemoryClient(worker);
+
+  let sessionId = "";
+  t.after(async () => {
+    // If an assertion failed, the delivered turn may still be blocked on the
+    // unanswered question, and worker.close() waits for it: cancel first.
+    // Each step is best-effort so a failing teardown still removes the temp home.
+    if (sessionId) await owner.rpc("session/cancel", { session_id: sessionId }).catch(() => {});
+    owner.dispatcher.close();
+    host.dispatcher.close();
+    await worker.close().catch(() => {});
+    await fixture.close().catch(() => {});
+    if (prevHome === undefined) delete process.env.RIND_HOME;
+    else process.env.RIND_HOME = prevHome;
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  await owner.rpc("initialize", {});
+  await host.rpc("initialize", {});
+  const created = await owner.rpc("session/create", { workspace_root: workspace });
+  sessionId = created.result.session_id;
+  // A conversation exists on disk only once it has a turn; this one is answered
+  // with plain text (request 1) and only ever reaches `owner`.
+  await owner.rpc("session/prompt", { session_id: sessionId, input: "Turn one" });
+  host.sent.length = 0;
+
+  // `host` never subscribed to the session — the state of the shared Runtime after
+  // a worker restart — and is the connection delivering into it (a settled team task).
+  const delivered = await host.rpc("rind/session/deliver", {
+    session_id: sessionId,
+    text: "The Port report is in; pick the pilot scope.",
+  });
+  assert.equal(delivered.result?.queued, true, JSON.stringify(delivered));
+
+  const requested = await waitForEvent(
+    host,
+    m => m.kind === "event" && m.event?.session_id === sessionId && m.event?.type === "user_question_requested",
+  );
+  assert.equal(requested.event.tool_call_id, "call-question-1");
+  assert.deepEqual(
+    requested.event.questions.map(q => q.question),
+    ["Which scope should the pilot use?"],
+  );
+  assert.deepEqual(turnLifecycleTypesFor(host, sessionId), ["turn_started", "user_question_requested"]);
+  assert.equal(contentEventsFor(host, sessionId).length, 0);
+  assert.ok(
+    eventsFor(owner, sessionId).some(m => m.event?.type === "assistant_message_completed"),
+    "the subscribed client still receives the content events",
+  );
+
+  // Answering hands the turn back to the model; it finishes and `host` sees it end
+  // without ever receiving content.
+  const answered = await host.rpc("rind/user-question/respond", {
+    session_id: sessionId,
+    tool_call_id: "call-question-1",
+    answers: [["Narrow"]],
+  });
+  assert.equal(answered.result.ok, true);
+  await waitForEvent(
+    host,
+    m => m.kind === "event" && m.event?.session_id === sessionId && m.event?.type === "turn_completed",
+  );
+  // The background-wait summary is published after the turn ends; observers get it too.
+  await waitForEvent(
+    host,
+    m => m.kind === "event" && m.event?.session_id === sessionId && m.event?.type === "background_wait_changed",
+  );
+  assert.deepEqual(
+    turnLifecycleTypesFor(host, sessionId),
+    [
+      "turn_started",
+      "user_question_requested",
+      "user_question_answered",
+      "tool_result",
+      "turn_completed",
+    ],
+  );
+  assert.equal(
+    lifecycleEventsFor(host, sessionId).find(m => m.event.type === "tool_result").event.tool_name,
+    "ask_user_question",
+  );
+  assert.equal(contentEventsFor(host, sessionId).length, 0);
 });
 
 test("Slash commands (/help, /status, /rename, /model, /skill, /import, /init), folder defaults, and workspace file boundaries", async t => {

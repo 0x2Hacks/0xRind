@@ -306,7 +306,7 @@ export const USER_QUESTION_TOOL_SPECS: readonly ToolSpec[] = [
     name: "ask_user_question",
     isAsync: false,
     description:
-      "Ask the user 1 to 4 focused questions when genuine ambiguity, preference/scope choices, or destructive decisions cannot be resolved by inspecting the workspace. Explore relevant context first; do not ask about discoverable facts or routine permissions.",
+      "Ask the user a decision they must own (direction, budget, risk, an irreversible change, a preference) that cannot be resolved by inspecting the workspace. Explore relevant context first; do not ask about discoverable facts, routine permissions, or technical micro-choices. End the message before the call with a compact decision brief: the goal, the evidence on both sides, each option's cost and consequence, and plain definitions for new terms.",
     parameters: {
       type: "object",
       properties: {
@@ -314,7 +314,8 @@ export const USER_QUESTION_TOOL_SPECS: readonly ToolSpec[] = [
           type: "array",
           minItems: 1,
           maxItems: 4,
-          description: "1 to 4 questions to present together.",
+          description:
+            "Usually one question. Present several together only when they decide the same thing.",
           items: {
             type: "object",
             properties: {
@@ -324,7 +325,8 @@ export const USER_QUESTION_TOOL_SPECS: readonly ToolSpec[] = [
               },
               question: {
                 type: "string",
-                description: "Clear, self-contained question shown to the user.",
+                description:
+                  "One short question in plain language, shown to the user. Keep evidence, definitions, and trade-offs in the brief or the option descriptions, not here.",
               },
               options: {
                 type: ["array", "null"],

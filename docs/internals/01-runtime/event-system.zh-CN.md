@@ -15,7 +15,9 @@ flowchart LR
     REPLAY --> ENV
 ~~~
 
-assistant_delta、tool_input_delta、tool_progress 等增量事件用于即时展示；turn_started、assistant_message_completed、tool_requested、tool_result 和终态等属于 durable 类。任务更新跨回合到达，使用空 turn_id 和原始 origin_turn_id，不会把旧回合重新激活。Dispatcher 按连接维护序号，并只把会话事件发给已订阅的连接。
+assistant_delta、tool_input_delta、tool_progress 等增量事件用于即时展示；turn_started、assistant_message_completed、tool_requested、tool_result 和终态等属于 durable 类。任务更新跨回合到达，使用空 turn_id 和原始 origin_turn_id，不会把旧回合重新激活。Dispatcher 按连接维护序号，会话的内容事件只发给已订阅的连接。
+
+生命周期事件是例外。`OBSERVE_EVENTS`（turn_started、各终态、user_question_requested 与 user_question_answered、background_wait_changed、会话改名与删除等）加上 `ask_user_question` 的 tool 结果不受订阅门限制：Worker 自行唤醒的会话——team delivery、排队的 follow-up、重启后的 continuation——从未被订阅，而共享 Runtime 的会话列表与空闲判定恰恰只依赖这些事件。观察者只收到生命周期事件；打开该会话的窗口通过 `session/replay` 重建内容。这份清单放在 protocol 包里，Dispatcher 与共享 Runtime 共用，不会漂移。
 
 事件不是第二份持久数据库。会话保存消息、工具记录与回合状态；重连时从这些事实投影 durable 事件。这个区分让实时界面可以丰富，而磁盘模型仍简单。
 
@@ -29,6 +31,6 @@ assistant_delta、tool_input_delta、tool_progress 等增量事件用于即时�
 
 例如工具请求发出后界面可立即展开工具块，但真正完成要看 tool_result 与持久记录。Task 的终态又可在原 turn 结束后抵达，所以它保留来源 turn，而不把已经结束的回合重新标成运行中。事件封装统一，业务寿命仍由事件类型决定。
 
-代码入口：[事件类型](../../../runtime/src/domain/events.ts)、[协议封装](../../../runtime/src/server/protocol.ts)、[重放投影](../../../runtime/src/server/protocol.ts)。验证：[事件测试](../../../runtime/test/domain.test.js)、[订阅测试](../../../runtime/test/server-protocol.test.js)。
+代码入口：[事件类型](../../../runtime/src/domain/events.ts)、[协议封装](../../../runtime/src/server/protocol.ts)、[重放投影](../../../runtime/src/server/protocol.ts)。验证：[事件测试](../../../runtime/test/domain.test.js)、[订阅测试](../../../runtime/test/server-protocol.test.js)、[会话列表测试](../../../runtime/test/live-sessions.test.js)、[共享 Runtime 观察者测试](../../../runtime/test/shared-server-observe.test.js)。
 
 [返回系列地图](../README.zh-CN.md)

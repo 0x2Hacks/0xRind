@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   CancellationTokenSource,
   CancelledError,
@@ -14,6 +15,7 @@ import {
   RIND_VERSION,
 } from "../dist/index.js";
 import { refreshSystemPrompt } from "../dist/prompts.js";
+import { USER_QUESTION_TOOL_SPECS } from "../dist/infrastructure/tools/control-tools.js";
 import { buildUserQuestionEvent, runUserQuestion } from "../dist/application/tool-processor.js";
 import {
   normalizeQuestionAnswers,
@@ -158,6 +160,17 @@ test("system prompts adapt conditionally to enabled tools and refresh cleanly", 
   assert.match(refreshed, /\/fixture/);
 });
 
+// The clarification section gained four decision-brief lines in Commit 17.
+// Builtin bodies shipped before that (reconstructed below from the current one)
+// do not have them, so they must be removed to reproduce the old body and its
+// registered digest.
+function withoutDecisionBriefLines(body) {
+  const start = body.indexOf("\n   - Ask only for decisions the user must own");
+  const stop = body.indexOf("\n\n", start);
+  assert.ok(start > 0 && stop > start, "clarification section must end with the decision-brief lines");
+  return body.slice(0, start) + body.slice(stop);
+}
+
 test("knife 1: pre-v0.0.2 builtin prompts (old communication clause) auto-refresh via registered digests", () => {
   const env = "<environment_context>\nCurrent Working Directory (Project Root): /fixture\n</environment_context>";
   const current = buildSystemPrompt({ environment: env });
@@ -169,7 +182,7 @@ test("knife 1: pre-v0.0.2 builtin prompts (old communication clause) auto-refres
   const oldClause =
     "   - The user shares the same workspace: do not dump full contents of files you just wrote; reference file paths (or `path:line`) instead. Analyze errors and iterate rather than giving up early.";
   // Reconstruct the two builtin bodies as shipped at 3ee5d1dc (before knife 1).
-  const oldDefault = buildSystemPrompt({ environment: env }).replace(newClause, oldClause);
+  const oldDefault = withoutDecisionBriefLines(buildSystemPrompt({ environment: env })).replace(newClause, oldClause);
   const oldNoQuestion = buildSystemPrompt({ environment: env, enableUserQuestion: false }).replace(newClause, oldClause);
   assert.notEqual(oldDefault, current, "fixture must really be the pre-knife body");
 
@@ -185,6 +198,64 @@ test("knife 1: pre-v0.0.2 builtin prompts (old communication clause) auto-refres
   const custom =
     "You are Rind, an advanced AI software engineer and coding agent.\n<operational_guidelines>\ncustom house rules\n</operational_guidelines>\ntail";
   assert.equal(refreshSystemPrompt(custom), custom);
+});
+
+test("Commit 17: ask_user_question carries the decision-brief disciplines, and bodies shipped at 8d39c5c3 auto-refresh to them", () => {
+  const env = "<environment_context>\nCurrent Working Directory (Project Root): /fixture\n</environment_context>";
+  const current = buildSystemPrompt({ environment: env });
+  const disciplines = [
+    "Ask only for decisions the user must own: direction, budget, risk, irreversible changes, preferences.",
+    "Brief before you ask: end the message that precedes the call with a compact decision brief",
+    "the key evidence on both sides (never only the favorable numbers)",
+    "Keep each `question` to one short sentence in plain language",
+    "Ask one question per call; present several together only when they decide the same thing.",
+  ];
+  const section = current.slice(
+    current.indexOf("**Clarification vs. Autonomy**"),
+    current.indexOf("**Clarification vs. Autonomy**") + 3000,
+  );
+  for (const line of disciplines) assert.ok(section.includes(line), `missing: ${line}`);
+  // The rules for asking travel with the tool only.
+  const withoutTool = buildSystemPrompt({ environment: env, enableUserQuestion: false });
+  assert.ok(!withoutTool.includes("Brief before you ask"));
+  assert.match(withoutTool, /concise, direct question in plain text/);
+
+  // The tool's own contract says the same thing.
+  const [spec] = USER_QUESTION_TOOL_SPECS;
+  assert.equal(spec.schema.function.name, "ask_user_question");
+  assert.match(spec.schema.function.description, /compact decision brief/);
+  assert.match(spec.schema.function.description, /evidence on both sides/);
+  assert.match(spec.schema.function.description, /technical micro-choices/);
+  const questions = spec.schema.function.parameters.properties.questions;
+  assert.match(questions.description, /Usually one question/);
+  assert.match(questions.items.properties.question.description, /One short question in plain language/);
+  // Zero schema change: same shape and limits as before.
+  assert.deepEqual(
+    { minItems: questions.minItems, maxItems: questions.maxItems },
+    { minItems: 1, maxItems: 4 },
+  );
+  assert.deepEqual(
+    Object.keys(questions.items.properties).sort(),
+    ["header", "multiple", "options", "question"],
+  );
+  assert.deepEqual(
+    Object.keys(questions.items.properties.options.items.properties).sort(),
+    ["description", "label"],
+  );
+
+  // Reconstruct the builtin body as shipped at 8d39c5c3 (Commit 16): the same
+  // section without the four appended lines. Its digest is registered, so a
+  // session opened on that body picks the new section up on its next request.
+  const oldDefault = withoutDecisionBriefLines(current);
+  assert.equal(
+    createHash("sha256").update(oldDefault.slice(0, oldDefault.indexOf("\n<environment_context>")).trim(), "utf8").digest("hex"),
+    "f3032553e18d17de91bed2d596b579abd777562806e190ef855f8d990ff73d8c",
+    "fixture must really be the body shipped at 8d39c5c3",
+  );
+  const refreshed = refreshSystemPrompt(oldDefault);
+  for (const line of disciplines) assert.ok(refreshed.includes(line), `not upgraded: ${line}`);
+  assert.match(refreshed, /\/fixture/);
+  assert.equal(refreshed, `${buildSystemPrompt({ environment: "" }).trimEnd()}\n${env}`);
 });
 
 test("multi-question ask_user_question event validation, label badge parsing, and structured answer output", async () => {

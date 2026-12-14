@@ -12,6 +12,7 @@ import { createLiveSessions } from "./live-sessions.js";
 import { createRemoteHost, type RemoteHost } from "../remote/host.js";
 import type { RemoteOptions, RemoteState } from "../remote/server.js";
 import { registerSharedWorkspace, samePath } from "../remote/workspaces.js";
+import { isObserveEvent } from "../protocol/runtime-protocol.js";
 
 const hostEntry = Boolean(process.argv[1]?.endsWith("shared-server.js"));
 const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
@@ -20,22 +21,6 @@ const writeStderr = (text: string): void => {
   const at = `[${new Date().toISOString()}] `;
   process.stderr.write(text.replace(/^(?=.)/gm, at));
 };
-
-const OBSERVE_EVENTS = new Set([
-  "turn_started",
-  "turn_completed",
-  "turn_failed",
-  "turn_cancelled",
-  "user_question_requested",
-  "user_question_answered",
-  "background_wait_changed",
-  "folder_defaults_changed",
-  "wait_released",
-  "session_discarded",
-  "session_deleted",
-  "session_renamed",
-  "session_settings_changed",
-]);
 
 const STOPPED_REMOTE_STATE: RemoteState = {
   running: false,
@@ -214,9 +199,7 @@ export async function startSharedServer(
         };
       }
       live.event(event);
-      const observeEvent =
-        OBSERVE_EVENTS.has(type) ||
-        (type === "tool_result" && event.event.tool_name === "ask_user_question");
+      const observeEvent = isObserveEvent(event.event);
       for (const peer of peers) {
         if (peer.sessions.has(event.session_id) || (peer.observe && observeEvent)) {
           peer.send({ event });

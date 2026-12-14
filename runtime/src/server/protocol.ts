@@ -201,6 +201,8 @@ export const DURABLE_EVENT_TYPES: ReadonlySet<string> = new Set([
   "task_updated",
 ]);
 
+export { OBSERVE_EVENTS, isObserveEvent } from "../protocol/runtime-protocol.js";
+
 export function eventDurability(event: Record<string, unknown>): "durable" | "incremental" {
   return DURABLE_EVENT_TYPES.has(String(event.type || "")) ? "durable" : "incremental";
 }

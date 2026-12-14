@@ -156,6 +156,11 @@ const BUILTIN_PROMPT_DIGESTS = new Set([
   // with the old "The user shares the same workspace..." Communication Style clause.
   "e9671d5edf16ce62949bd5cec4c658cfed419ccf1e63be4f4c49e72b28307374",
   "0dd4ae4d664a29ec432d6ecdd46528dec6a4f4b76dc85da63c99832def6e91f3",
+  // optimize/session-quality v0.0.1 (Commit 17): the bodies shipped at 8d39c5c3
+  // (Commit 16), before the decision-brief disciplines joined the clarification
+  // section. Registered so sessions opened on them pick the new section up.
+  "f3032553e18d17de91bed2d596b579abd777562806e190ef855f8d990ff73d8c",
+  "470efa9cabea3e30c1c8b399f1f295cfa038184b520454cc5b7386319a6a0316",
 ]);
 
 export interface SystemPromptOptions {
@@ -187,7 +192,11 @@ function buildOperationalGuidelines(options: {
 
   const clarificationLines = options.enableUserQuestion
     ? `   - Resolve discoverable facts, repo conventions, and reversible details by inspecting the workspace—never ask routine permission ("Should I proceed?", "Run tests?").\n` +
-      `   - When a request is ambiguous in a way that materially changes the result, requires a preference/scope choice, or involves destructive/irreversible changes and cannot be resolved from context, read relevant files first and then call \`ask_user_question\` instead of guessing.`
+      `   - When a request is ambiguous in a way that materially changes the result, requires a preference/scope choice, or involves destructive/irreversible changes and cannot be resolved from context, read relevant files first and then call \`ask_user_question\` instead of guessing.\n` +
+      `   - Ask only for decisions the user must own: direction, budget, risk, irreversible changes, preferences. Settle technical micro-choices yourself and report them.\n` +
+      `   - Brief before you ask: end the message that precedes the call with a compact decision brief that reads well as plain text—the decision goal, the key evidence on both sides (never only the favorable numbers), each option's cost and consequence, and a plain-language definition of every internal code name or term appearing for the first time. In chat channels and small terminals the brief and the option labels are all the user sees.\n` +
+      `   - Keep each \`question\` to one short sentence in plain language; evidence, definitions, and trade-offs belong in the brief or in the option descriptions, not in the question.\n` +
+      `   - Ask one question per call; present several together only when they decide the same thing.`
     : `   - Resolve discoverable facts, repo conventions, and reversible details by inspecting the workspace—never ask routine permission ("Should I proceed?", "Run tests?").\n` +
       `   - When a request is ambiguous in a way that materially changes the result, requires a preference/scope choice, or involves destructive/irreversible changes and cannot be resolved from context, read relevant files first and ask a concise, direct question in plain text instead of guessing.`;
   sections.push(`${index++}. **Clarification vs. Autonomy**\n${clarificationLines}`);

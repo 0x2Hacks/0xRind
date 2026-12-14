@@ -28,6 +28,7 @@ import {
   fileList,
   fileRead,
   fileWrite,
+  isObserveEvent,
   iterDurableEvents,
   renderResumePreview,
   resolveManyFolderDefaults,
@@ -1917,7 +1918,14 @@ export class RuntimeDispatcher {
 
   private async sendEvent(event: Record<string, unknown>): Promise<void> {
     const eventSessionId = String(event.session_id || "");
-    if (eventSessionId && !this.subscribed.has(eventSessionId)) {
+    // Lifecycle events pass the subscription gate. A session woken without a
+    // window — a team delivery, a queued follow-up, a continuation after a worker
+    // restart — is never subscribed, and dropping its turn_started /
+    // user_question_requested / turn_completed left the sidebar, the Inbox, and
+    // the shared Runtime's idle check blind to a turn that was running or waiting
+    // on the user. Content events stay gated: a window that opens the session
+    // rebuilds them from session/replay.
+    if (eventSessionId && !this.subscribed.has(eventSessionId) && !isObserveEvent(event)) {
       return;
     }
     await this._writer.send(eventEnvelope(event, 0) as unknown as Record<string, unknown>);

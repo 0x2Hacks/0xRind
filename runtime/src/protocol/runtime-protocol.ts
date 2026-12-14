@@ -235,6 +235,45 @@ export function isRuntimeEventForTurn(
   return !eventTurnId || Boolean(turnId && eventTurnId === turnId);
 }
 
+/**
+ * Lifecycle events that describe a session rather than stream its content. The
+ * shared Runtime forwards these to observers (window chrome, the agents panel,
+ * the remote host) even when no window has the session open, so "Working" /
+ * "Needs input" stays visible for sessions that were woken in the background — a
+ * team delivery, a queued follow-up, or a continuation after a worker restart.
+ * The app-server dispatcher and the shared Runtime must agree on this list, which
+ * is why it lives here rather than in either of them.
+ */
+export const OBSERVE_EVENTS: ReadonlySet<string> = new Set([
+  "turn_started",
+  "turn_completed",
+  "turn_failed",
+  "turn_cancelled",
+  "user_question_requested",
+  "user_question_answered",
+  "background_wait_changed",
+  "folder_defaults_changed",
+  "wait_released",
+  "session_discarded",
+  "session_deleted",
+  "session_renamed",
+  "session_settings_changed",
+]);
+
+/**
+ * Whether an event payload (the `event` object, not its envelope) is one that
+ * observers must see regardless of what they are subscribed to.
+ */
+export function isObserveEvent(event: unknown): boolean {
+  if (!isRecord(event) || typeof event.type !== "string") return false;
+  return (
+    OBSERVE_EVENTS.has(event.type) ||
+    // The answer hands the turn back to the model, so observers flip
+    // "Needs input" back to "Working" on this tool result.
+    (event.type === "tool_result" && event.tool_name === "ask_user_question")
+  );
+}
+
 export interface UserQuestionOption {
   label: string;
   description: string;
