@@ -20,6 +20,14 @@ During compaction, CompactionService reads a bounded summary of the current plan
 
 The plan_updated event is emitted as soon as TurnRunner parses the model's call; by itself it cannot prove that the plan.json write succeeded, and in the end it is the tool_result that counts. This distinction also applies to the UI: declaring that an update is about to happen and having committed an update are different stages.
 
+## Current-Turn Contract and Close-Out Feedback
+
+update_plan is strictly for steps that can be executed directly in the current turn or its execution chain. Cross-date schedules, future watchdogs or reminders, and items that wait on the user or on an external reply do not belong in plan; they go into prose reports or an on-disk ledger. Before the final delivery, every step should be completed or cancelled, or the plan cleared with an empty list.
+
+The tool result carries a close-out status instead of a bare acknowledgement: `Plan cleared — ready to deliver.` for an empty list, `Plan updated (3/3 completed — ready to deliver).` when every step is terminal, and `Plan updated (2/4 completed; remaining: 1 in_progress, 1 pending). Finish executable steps or cancel/clear deferred, cross-date, or user-waiting items before final delivery.` while steps remain. The model therefore sees the unfinished count before drafting its final response.
+
+Plan-Guard is the backstop, not the primary channel. At the end of a sampling round without tool calls, TurnRunner reminds the model at most once per turn, and only when update_plan was called in that same turn and plan.json still holds pending or in_progress steps. A plan.json left over from an earlier turn never fires the guard. Delegated work, a pending ask_user_question, any non-complete goal, a running on_exit task, and missing or corrupt plan files all pass through without a reminder.
+
 ## One Plan Has Only One Current Value
 
 ~~~json
@@ -30,6 +38,6 @@ This is the shape of update_plan's arguments, not the complete on-disk format of
 
 A corrupted plan file must not be treated by default as "all tasks are done". Read errors must be reported clearly, and attaching the plan during compaction uses best-effort reading; even when the plan is absent, the original tool and message facts remain available for tracing, but a new handoff must not fabricate progress.
 
-Code entry points: [plan tools](../../../runtime/src/infrastructure/tools/control-tools.ts), [plan storage](../../../runtime/src/infrastructure/persistence/session-store.ts), [plan specification](../../../runtime/src/domain/models.ts). Verification: [plan tools](../../../runtime/test/tools.test.js), [session isolation](../../../runtime/test/persistence.test.js), [compaction summary](../../../runtime/test/context-and-turn.test.js).
+Code entry points: [plan tools](../../../runtime/src/infrastructure/tools/control-tools.ts), [plan storage](../../../runtime/src/infrastructure/persistence/session-store.ts), [plan specification](../../../runtime/src/domain/models.ts). Verification: [plan tools](../../../runtime/test/tools.test.js), [plan guard and close-out feedback](../../../runtime/test/plan-guard.test.js), [session isolation](../../../runtime/test/persistence.test.js), [compaction summary](../../../runtime/test/context-and-turn.test.js).
 
 [Back to the series map](../README.md)

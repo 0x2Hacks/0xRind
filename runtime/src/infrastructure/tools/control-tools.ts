@@ -7,6 +7,7 @@ import { CancelledError } from "../../domain/errors.js";
 import {
   GOAL_TERMINAL_STATUSES,
   type ImageAttachment,
+  type PlanItem,
   normalizeGoalStatus,
   normalizePlan,
   toolCancelled,
@@ -159,10 +160,54 @@ function upstreamErrorExtras(failure: Record<string, unknown>): string {
   return text;
 }
 
+const PLAN_CLOSE_OUT_REMINDER =
+  "Finish executable steps or cancel/clear deferred, cross-date, or user-waiting items before final delivery.";
+
+/**
+ * Close-out feedback returned by `update_plan`. The tool result is the first
+ * place the model looks after writing a plan, so the unfinished-step count is
+ * reported here (before the final response is drafted) instead of only being
+ * caught later by Plan-Guard.
+ */
+function planCloseOutMessage(plan: readonly PlanItem[]): string {
+  if (plan.length === 0) return "Plan cleared — ready to deliver.";
+  let completed = 0;
+  let cancelled = 0;
+  let inProgress = 0;
+  let pending = 0;
+  for (const item of plan) {
+    switch (item.status) {
+      case "completed":
+        completed += 1;
+        break;
+      case "cancelled":
+        cancelled += 1;
+        break;
+      case "in_progress":
+        inProgress += 1;
+        break;
+      case "pending":
+        pending += 1;
+        break;
+    }
+  }
+  const progress = `${completed}/${plan.length} completed${cancelled > 0 ? `, ${cancelled} cancelled` : ""}`;
+  // Spec wording: "Plan updated (3/3 completed — ready to deliver)."
+  if (inProgress + pending === 0) {
+    return `Plan updated (${progress} — ready to deliver).`;
+  }
+  const remaining: string[] = [];
+  if (inProgress > 0) remaining.push(`${inProgress} in_progress`);
+  if (pending > 0) remaining.push(`${pending} pending`);
+  return `Plan updated (${progress}; remaining: ${remaining.join(", ")}). ${PLAN_CLOSE_OUT_REMINDER}`;
+}
+
 export function updatePlan(plan: unknown, sessionBase: string | null): string {
+  let closeOut = "";
   try {
     const normalized = normalizePlan(plan);
     writePlan(normalized, sessionBase);
+    closeOut = planCloseOutMessage(normalized);
   } catch (exc) {
     const err = exc as NodeJS.ErrnoException;
     if (err?.code === "ENOENT") {
@@ -176,7 +221,7 @@ export function updatePlan(plan: unknown, sessionBase: string | null): string {
     }
     return toolError("update_plan", String(exc), "Error");
   }
-  return toolOk("update_plan", "Plan updated");
+  return toolOk("update_plan", closeOut);
 }
 
 export function createPlanToolSpec(sessionBaseProvider?: (() => string | null) | null): ToolSpec {
@@ -184,12 +229,13 @@ export function createPlanToolSpec(sessionBaseProvider?: (() => string | null) |
     name: "update_plan",
     isAsync: false,
     description:
-      "Maintain a lightweight plan for a multi-step task. Every call must submit the complete list; array order is both the display and the execution priority. Stores control state only, not factual summaries. Status must be pending, in_progress, completed, or cancelled, with at most one in_progress; mark a step completed only after the work is done and verified.",
+      "Maintain a lightweight plan for a multi-step task. Use it strictly for steps that can be executed directly in the current turn or its execution chain: never put cross-date schedules, future watchdogs or reminders, or items that wait on the user or on an external reply into plan (report those in prose or keep them in an on-disk ledger instead). Every call must submit the complete list; array order is both the display and the execution priority. Stores control state only, not factual summaries. Status must be pending, in_progress, completed, or cancelled, with at most one in_progress; mark a step completed only after the work is done and verified. Before the final delivery, mark every step completed (done and verified) or cancelled (dropped or deferred), or clear the plan with an empty array; the result reports how many steps remain unfinished.",
     parameters: {
       type: "object",
       properties: {
         plan: {
-          description: "The complete plan; pass an empty array to clear the current plan.",
+          description:
+            "The complete plan of current-turn executable steps; pass an empty array to clear the current plan.",
           type: "array",
           items: {
             type: "object",

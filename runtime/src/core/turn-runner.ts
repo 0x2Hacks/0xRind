@@ -1,4 +1,3 @@
-import { statSync as _planStatSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
@@ -52,7 +51,6 @@ import {
   parseToolArgs,
   validateCompactHandoffBoundary,
   validateModelMessageBoundary,
-  COMPACT_CONTINUATION_USER_CONTENT,
   TERMINAL_STATES,
   type ChatClient,
   type ImageAttachment,
@@ -73,7 +71,6 @@ import {
   JsonlSessionStore,
   buildPlanSnapshot,
   loadPlanIfExists,
-  CONTEXT_RECORD_KINDS,
 } from "../infrastructure/persistence/session-store.js";
 import {
   appendUsageRecord,
@@ -457,32 +454,30 @@ export async function* pumpModelStreamEvents(options: {
 
 const MAX_STEP_RECOVERY_ATTEMPTS = 3;
 
+/** Plan-Guard never reminds more than once per turn; after that the turn ends. */
+export const PLAN_GUARD_MAX_FIRES_PER_TURN = 1;
+
 // Plan-Guard: decide whether a turn about to end still has unfinished plan
 // steps worth one more sampling round. Pure so tests can cover every rail.
+//
+// Current-turn only: the plan must have been created/updated in this very
+// turn (`turnToolNames` contains "update_plan"). A plan.json left over from
+// an earlier turn is never consulted, so an abandoned plan cannot resurrect
+// itself as a post-delivery "zombie" reminder on later turns.
 export function evaluatePlanGuard(options: {
   plan: readonly { step: string; status: string }[] | null;
   goalActive: boolean;
   unfinishedOnExitTasks: boolean;
   turnToolNames: readonly string[] | ReadonlySet<string>;
   guardFiredCount: number;
-  guardCap?: number;
-  realUserTurnsSincePlan?: number;
-  maxStaleUserTurns?: number;
 }): string[] | null {
-  const cap = Math.max(1, options.guardCap ?? 2);
-  if (options.guardFiredCount >= cap) return null;
-  const maxStale = Math.max(0, options.maxStaleUserTurns ?? 1);
-  if (
-    typeof options.realUserTurnsSincePlan === "number" &&
-    options.realUserTurnsSincePlan > maxStale
-  ) {
-    return null;
-  }
+  if (options.guardFiredCount >= PLAN_GUARD_MAX_FIRES_PER_TURN) return null;
   const toolNames = options.turnToolNames;
   const called = (name: string): boolean =>
     typeof (toolNames as ReadonlySet<string>).has === "function"
       ? (toolNames as ReadonlySet<string>).has(name)
       : (toolNames as readonly string[]).includes(name);
+  if (!called("update_plan")) return null;
   if (called("delegate") || called("ask_user_question")) {
     return null;
   }
@@ -1172,13 +1167,20 @@ export class TurnRunner {
     });
   }
 
-  /** Plan-Guard: compose the one-shot continuation reminder for a turn about
-   *  to end with unfinished plan steps, or null when any safety rail passes. */
+  /** Plan-Guard: compose the single-shot close-out reminder for a turn that
+   * updated its plan in this very turn and is about to end with unfinished
+   * steps, or null when any safety rail passes. */
   private async planGuardReminder(
     session: JsonlSessionStore,
     turnToolNames: ReadonlySet<string>,
     firedCount: number,
   ): Promise<string | null> {
+    // Current-turn gate and per-turn cap come first: unless update_plan ran in
+    // this turn the on-disk plan is never read (whatever its age), so no
+    // stale plan.json from an earlier turn can fire and no I/O is spent.
+    if (firedCount >= PLAN_GUARD_MAX_FIRES_PER_TURN || !turnToolNames.has("update_plan")) {
+      return null;
+    }
     try {
       let unfinishedOnExitTasks = false;
       if (this.taskNotifications && session.sessionId) {
@@ -1198,45 +1200,19 @@ export class TurnRunner {
         goalActive = Boolean(goal && goal.status !== "complete");
       } catch {}
       const plan = loadPlanIfExists(session.sessionBasePath);
-      let realUserTurnsSincePlan = 0;
-      if (plan && !turnToolNames.has("update_plan") && session.sessionBasePath) {
-        try {
-          const planMtimeMs = _planStatSync(path.join(session.sessionBasePath, "plan.json")).mtimeMs;
-          // includeIds backfills ts; projected user messages keep internal kinds only
-          // as _rind_meta (skill_snapshot/team_delivery/skill_catalog), never as meta.
-          const visible = await session.getMessagesSlice({ includeInternal: false, includeIds: true });
-          for (const msg of visible) {
-            if (msg.role !== "user") continue;
-            const mMeta = (msg._rind_meta || msg.meta) as Record<string, unknown> | undefined || {};
-            if (typeof mMeta.kind === "string" && CONTEXT_RECORD_KINDS.has(mMeta.kind)) {
-              continue;
-            }
-            const content = typeof msg.content === "string" ? msg.content.trim() : "";
-            if (!content || content === COMPACT_CONTINUATION_USER_CONTENT) continue;
-            if (content.startsWith("<runtime_notification") || content.startsWith('{"runtime_notification":') || content.startsWith("Delegated work settled:")) {
-              continue;
-            }
-            const tsMs = Date.parse(String(msg.ts ?? ""));
-            if (Number.isFinite(tsMs) && tsMs > planMtimeMs) {
-              realUserTurnsSincePlan += 1;
-            }
-          }
-        } catch {}
-      }
       const remaining = evaluatePlanGuard({
         plan,
         goalActive,
         unfinishedOnExitTasks,
         turnToolNames,
         guardFiredCount: firedCount,
-        realUserTurnsSincePlan,
       });
       if (!remaining) return null;
       return (
         `<runtime_notification kind="plan_guard">\n` +
-        "Plan-Guard: this session's plan still has unfinished steps:\n" +
+        "Plan-Guard: the plan updated in this turn still has unfinished steps:\n" +
         remaining.map((step, index) => `${index + 1}. ${step}`).join("\n") +
-        "\nClose-out rule: continue and finish these steps (verify the actual artifacts, or mark them completed/cancelled in the plan) before reporting to the user; pause and ask only if genuinely blocked on a user decision.\n" +
+        "\nClose-out rule (one reminder per turn): if a listed step is already done, or is cross-date, waiting on an external reply, or waiting on a user decision, simply call update_plan to mark it completed/cancelled (or clear the plan with []) and finish with a brief acknowledgement. Otherwise continue and finish the executable steps (verify the actual artifacts) before reporting to the user; pause and ask only if genuinely blocked on a user decision. Do NOT repeat reports already delivered to the user and do NOT run pointless shell commands (such as date) just to close the plan.\n" +
         "</runtime_notification>"
       );
     } catch {
