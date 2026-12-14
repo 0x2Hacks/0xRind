@@ -1101,14 +1101,18 @@ test("tool-output pruning folds oversized old tool outputs in the request view o
   const built = await tightManager.buildMessagesAsync(store, { includeSkillCatalog: false });
 
   assert.equal(built.stats.tool_output_pruning?.applied, true);
-  assert.equal(built.stats.tool_output_pruning.folded_messages, 2);
+  // Commit 13 (P1-1): the watermark is quantized in 3-turn epochs starting from
+  // the first turn older than `protectedTurns`, so with 5 real user turns only
+  // `question 1` is folded and the pruned prefix stays byte-identical until
+  // the next epoch boundary (question 7).
+  assert.equal(built.stats.tool_output_pruning.folded_messages, 1);
   assert.ok(built.stats.tool_output_pruning.chars_saved > 0);
   assert.equal(built.stats.tool_output_pruning.soft_threshold_tokens, 550);
 
   const byCallId = new Map(
     built.messages.filter(m => m.role === "tool").map(m => [String(m.tool_call_id), m]),
   );
-  for (const callId of ["call_1", "call_2"]) {
+  for (const callId of ["call_1"]) {
     const folded = byCallId.get(callId);
     assert.ok(folded, `expected folded view for ${callId}`);
     assert.match(String(folded.content), /^\[tool output pruned for request budget\] tool=search_code /);
@@ -1119,7 +1123,7 @@ test("tool-output pruning folds oversized old tool outputs in the request view o
     assert.equal(String(folded.content).includes(`tail marker ${callId.slice(5)}`), false);
     assert.ok(String(folded.content).length <= 500, "placeholder keeps only a short preview");
   }
-  for (const callId of ["call_3", "call_4"]) {
+  for (const callId of ["call_2", "call_3", "call_4"]) {
     const verbatim = byCallId.get(callId);
     assert.ok(verbatim, `expected verbatim view for ${callId}`);
     assert.equal(String(verbatim.content), bigOutput(callId.slice(5)));
@@ -1238,6 +1242,9 @@ test("deterministic fallback handoff emits Active Truth & Superseded Artifacts f
   assert.doesNotMatch(handoff, /versions of \/tmp\/report\/STATE\.md/);
   assert.match(handoff, /<user_request>\nproduce the quarterly manifest\n<\/user_request>/);
 
+  // Commit 13 (P1-2c): a follow-up compaction whose own range holds no
+  // mutations must carry forward the still-valid ACTIVE / SUPERSEDED entries
+  // from the previous handoff instead of resetting to "None recorded.".
   const noMutationRecord = await new CompactionService().compactAsync(
     store,
     [built.internal_messages[0]],
@@ -1246,8 +1253,32 @@ test("deterministic fallback handoff emits Active Truth & Superseded Artifacts f
   );
   const plainHandoff = String(noMutationRecord.handoff_message.content);
   assert.match(plainHandoff, /## Active Truth & Superseded Artifacts/);
-  assert.match(plainHandoff, /No authoritative file mutations were recorded in the compacted range/);
-  assert.match(plainHandoff, /SUPERSEDED \/ DO NOT USE: None recorded\./);
+  const finalTruth = plainHandoff.slice(plainHandoff.lastIndexOf("## Active Truth"));
+  assert.match(finalTruth, /ACTIVE: files currently authoritative on disk/);
+  assert.match(finalTruth, /- \/tmp\/report\/manifest\.json \(latest mutation: write_file\)/);
+  assert.match(finalTruth, /- \/tmp\/report\/STATE\.md \(latest mutation: edit_file\)/);
+  assert.match(finalTruth, /- versions of \/tmp\/report\/manifest\.json written before the latest write_file/);
+  assert.equal(
+    (finalTruth.match(/- \/tmp\/report\/manifest\.json \(latest mutation/g) || []).length,
+    1,
+    "carried-forward entries are merged, never duplicated",
+  );
+
+  // With no previous handoff and no mutations in range the section stays explicit.
+  const emptyStore = new JsonlSessionStore({ sessionDir: path.join(tmp, "empty"), workspaceRoot: tmp });
+  await emptyStore.initialize();
+  await emptyStore.persistUserInput("just talking");
+  await emptyStore.persistMessage("assistant", "no files touched");
+  const emptyBuilt = await new ContextManager().buildMessagesAsync(emptyStore, { includeSkillCatalog: false });
+  const emptyRecord = await new CompactionService().compactAsync(
+    emptyStore,
+    emptyBuilt.internal_messages,
+    failingClient,
+    { reason: "manual", phase: "manual", contextStats: { context_window_tokens: 32000 } },
+  );
+  const emptyHandoff = String(emptyRecord.handoff_message.content);
+  assert.match(emptyHandoff, /No authoritative file mutations were recorded in the compacted range/);
+  assert.match(emptyHandoff, /SUPERSEDED \/ DO NOT USE: None recorded\./);
 });
 
 test("tail-window preservation retains up to two recent turns and degrades to full fold safely", async t => {
@@ -1357,9 +1388,12 @@ test("pruning defers auto compaction: pressure decision is computed on the prune
   };
 
   // Case 1: raw estimate is above the 75% limit, pruning pulls it below -> no auto compact.
+  // Commit 13 (P1-1): quantized 3-turn watermark folds exactly `question 1` here
+  // (5 real user turns -> 2 eligible -> first epoch only), so turn 1 carries a
+  // large enough output that folding it alone drops below the limit.
   const smallStore = await makeStore();
-  await persistToolTurn(smallStore, 1, 2800);
-  await persistToolTurn(smallStore, 2, 2800);
+  await persistToolTurn(smallStore, 1, 9000);
+  await persistToolTurn(smallStore, 2, 150);
   for (const index of [3, 4, 5]) {
     await smallStore.persistUserInput(`question ${index}`);
     await smallStore.persistMessage("assistant", `done ${index}`);
@@ -1370,7 +1404,7 @@ test("pruning defers auto compaction: pressure decision is computed on the prune
   const smallBuilt = await manager.buildMessagesAsync(smallStore, { includeSkillCatalog: false });
 
   assert.equal(smallBuilt.stats.tool_output_pruning?.applied, true);
-  assert.equal(smallBuilt.stats.tool_output_pruning.folded_messages, 2);
+  assert.equal(smallBuilt.stats.tool_output_pruning.folded_messages, 1);
   assert.ok(
     smallBuilt.stats.tool_output_pruning.raw_estimated_input_tokens >= 750,
     `raw estimate should exceed the 75% limit, got ${smallBuilt.stats.tool_output_pruning.raw_estimated_input_tokens}`,
@@ -1387,9 +1421,11 @@ test("pruning defers auto compaction: pressure decision is computed on the prune
   );
   const internalTools = smallBuilt.internal_messages.filter(m => m.role === "tool");
   assert.equal(internalTools.length, 2);
-  for (const toolMessage of internalTools) {
-    assert.equal(String(toolMessage.content).length, 2800 + 7, "internal view keeps full outputs");
-  }
+  assert.deepEqual(
+    internalTools.map(m => String(m.content).length),
+    [9000 + 7, 150 + 7],
+    "internal view keeps full outputs",
+  );
 
   // Case 2: pruning still leaves the view at/above the limit (protected recent turns are large) -> compact fires.
   const bigStore = await makeStore();
@@ -1524,4 +1560,1010 @@ test("manual and overflow compaction full-fold; only reason=auto keeps the tail 
   assert.equal(nonAuto.cut, nonAuto.rawCount, "any non-auto reason must full-fold");
   const auto = await cutFor("auto");
   assert.equal(auto.cut, auto.rawCount - 4, "auto keeps exactly the last two turns");
+});
+
+// ---------------------------------------------------------------------------
+// Commit 13: Compaction Hardening regression tests (REQ-20261214)
+// ---------------------------------------------------------------------------
+
+const C13 = {
+  async store(tmp, name) {
+    const dir = path.join(tmp, name);
+    await mkdir(dir, { recursive: true });
+    const store = new JsonlSessionStore({
+      sessionDir: dir,
+      workspaceRoot: dir,
+      model: "c13-model",
+      provider: "openai",
+      systemPrompt: "sys",
+    });
+    await store.initialize();
+    return store;
+  },
+  async toolTurn(store, idx, content, { toolRow = true, attachments = null } = {}) {
+    await store.persistUserInput(`q${idx}`);
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: `call_${idx}`, name: "search_code", raw_args: "{}" }] },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall(
+      `call_${idx}`,
+      "search_code",
+      {},
+      "{}",
+      now,
+      now,
+      content,
+      content,
+      null,
+      null,
+      attachments,
+    );
+    if (toolRow) {
+      await store.persistMessage("tool", "", {
+        toolCallId: `call_${idx}`,
+        toolName: "search_code",
+        ...(attachments ? { attachments } : {}),
+      });
+    }
+    await store.persistMessage("assistant", `done${idx}`);
+  },
+  async plainTurn(store, idx, chars = 0) {
+    await store.persistUserInput(`q${idx}${chars ? "u".repeat(chars) : ""}`);
+    await store.persistMessage("assistant", `a${idx}${chars ? "v".repeat(chars) : ""}`);
+  },
+  okClient(content = "Handoff.") {
+    return {
+      async create() {
+        return {
+          content,
+          tool_calls: [],
+          usage: null,
+          reasoning_content: null,
+          finish_reason: "stop",
+        };
+      },
+    };
+  },
+  failClient() {
+    return { async create() { throw new Error("compact backend down"); } };
+  },
+  runner(client, contextManager) {
+    const registry = new DefaultToolRegistry([
+      new ToolSpec({
+        name: "search_code",
+        description: "stub",
+        parameters: { type: "object", properties: {} },
+        handler: async () => '{"ok":true}',
+      }),
+    ]);
+    return new TurnRunner({
+      chatClient: client,
+      toolProcessor: new ToolCallProcessor({
+        toolExecutor: new ToolExecutor(registry),
+        toolResultNormalizer: new ToolResultNormalizer(),
+      }),
+      streamParser: new MessageStreamParser(),
+      toolSchemas: registry.schemas,
+      contextManager,
+      compactionService: new CompactionService(),
+    });
+  },
+  truth(content) {
+    const text = String(content);
+    const i = text.lastIndexOf("## Active Truth");
+    return i >= 0 ? text.slice(i) : "";
+  },
+};
+
+test("C13 P0-1: TurnRunner.runCompact feeds the summarizer unpruned internal_messages", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p0-1-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = await C13.store(tmp, "s");
+  const big = n => `SHA:abc${n} ERROR:disk full VERDICT:fail_${n} ` + "v".repeat(7500);
+  for (const i of [1, 2, 3]) await C13.toolTurn(store, i, big(i));
+  for (const i of [4, 5, 6, 7]) await C13.plainTurn(store, i);
+
+  const client = new ScriptedCompactChatClient();
+  const cm = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 10000 })),
+  });
+  const runtime = new AgentRuntime({ turnRunner: C13.runner(client, cm), sessionStore: store });
+  await runtime.compactContext("manual");
+
+  assert.equal(client.createCalls.length, 1, "manual compaction invoked the summarizer once");
+  const payload = JSON.stringify(client.createCalls[0].messages);
+  for (const n of [1, 2, 3]) {
+    assert.ok(payload.includes(`VERDICT:fail_${n}`), `summarizer must see full tool output #${n}`);
+    assert.ok(payload.includes(`SHA:abc${n}`), `summarizer must see SHA marker #${n}`);
+  }
+  assert.doesNotMatch(payload, /tool output pruned for request budget/, "pruning placeholders never reach the summarizer");
+});
+
+test("C13 P0-2: pruning triggers on server-calibrated tokens and preserves the calibration ratio", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p0-2-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  // (a) Server calibration says the context is at 95% while the raw local
+  // estimate sits below the 55% soft threshold: pruning must still fire on the
+  // calibrated trigger and scale post-pruning active tokens proportionally.
+  {
+    const store = await C13.store(tmp, "a");
+    for (let i = 0; i < 6; i += 1) await C13.toolTurn(store, i, "x".repeat(2100));
+    const cm = new ContextManager({
+      estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 20000 })),
+    });
+    const base = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(base.stats.tool_output_pruning, undefined, "no anchor yet: raw local estimate is below the soft threshold");
+    const anchorLocal = base.stats.estimated_input_tokens;
+    const anchorServer = 19000;
+    const anchored = attachContextAnchor(
+      normalizeSamplingUsage(
+        { input_tokens: anchorServer, output_tokens: 5 },
+        { samplingKind: "assistant", contextWindowTokens: 20000 },
+      ),
+      { contextStats: base.stats, model: "c13-model", compactGeneration: await store.getCompactGeneration() },
+    );
+    await store.persistSamplingUsage(anchored);
+    const built = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(built.stats.tool_output_pruning?.applied, true, "pruning fires on calibrated tokens even when raw local < soft threshold");
+    assert.ok(
+      built.stats.tool_output_pruning.raw_estimated_input_tokens <
+        built.stats.tool_output_pruning.soft_threshold_tokens,
+      "raw local estimate is genuinely below the soft threshold",
+    );
+    assert.equal(built.stats.auto_compact_anchor_usable, true);
+    assert.equal(built.stats.auto_compact_anchor_fallback_reason, null);
+    assert.equal(built.stats.auto_compact_token_source, "assistant_usage_plus_local_delta");
+    const expectedScaled = Math.round(anchorServer * (built.stats.estimated_input_tokens / anchorLocal));
+    assert.equal(built.stats.auto_compact_active_tokens, expectedScaled, "post-pruning active tokens scale proportionally by server/local ratio");
+    assert.ok(built.stats.estimated_input_tokens < built.stats.auto_compact_token_limit, "uncalibrated local tokens would have missed auto-compact");
+    assert.ok(built.stats.auto_compact_active_tokens >= built.stats.auto_compact_token_limit, "calibrated active tokens still exceed auto-compact limit");
+    assert.equal(built.decisions.auto_compact_token_limit_reached, true, "server-calibrated pressure still triggers auto-compact");
+  }
+
+  // (b) First-time pruning shrinks effectiveEstimate strictly below a
+  // pre-pruning anchor (3 turns -> anchor -> 4th turn activates pruning): the
+  // anchor must stay usable and scale proportionally instead of falling back to
+  // `current_estimate_below_anchor` and silently bypassing auto-compact.
+  {
+    const store = await C13.store(tmp, "b");
+    await C13.toolTurn(store, 0, "x".repeat(2200));
+    await C13.toolTurn(store, 1, "y".repeat(5200));
+    await C13.toolTurn(store, 2, "z".repeat(5200));
+    const cm = new ContextManager({
+      estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 10000 })),
+    });
+    const base = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(base.stats.tool_output_pruning, undefined, "3 turns <= protectedTurns: anchor is pre-pruning");
+    const anchorLocal = base.stats.estimated_input_tokens;
+    const anchorServer = 9500; // 95% of 10000
+    const anchored = attachContextAnchor(
+      normalizeSamplingUsage(
+        { input_tokens: anchorServer, output_tokens: 5 },
+        { samplingKind: "assistant", contextWindowTokens: 10000 },
+      ),
+      { contextStats: base.stats, model: "c13-model", compactGeneration: await store.getCompactGeneration() },
+    );
+    await store.persistSamplingUsage(anchored);
+    // 4th real user turn unlocks pruning of turn 0, dropping local estimate below anchorLocal
+    // while real calibrated usage stays >75% because protected turns 1 & 2 dominate.
+    await C13.plainTurn(store, 3, 20);
+    const built = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(built.stats.tool_output_pruning?.applied, true);
+    assert.ok(
+      built.stats.estimated_input_tokens < anchorLocal,
+      `pruned local (${built.stats.estimated_input_tokens}) must drop below pre-pruning anchorLocal (${anchorLocal})`,
+    );
+    assert.ok(
+      built.stats.tool_output_pruning.raw_estimated_input_tokens >= anchorLocal,
+      "raw unpruned estimate remains >= anchorLocal",
+    );
+    assert.equal(built.stats.auto_compact_anchor_usable, true, "anchor must not be discarded by pruning");
+    assert.equal(built.stats.auto_compact_anchor_fallback_reason, null);
+    assert.equal(built.stats.auto_compact_token_source, "assistant_usage_plus_local_delta");
+    const expectedScaled = Math.round(anchorServer * (built.stats.estimated_input_tokens / anchorLocal));
+    assert.equal(built.stats.auto_compact_active_tokens, expectedScaled);
+    assert.ok(built.stats.estimated_input_tokens < built.stats.auto_compact_token_limit, "uncalibrated local alone is below limit");
+    assert.ok(built.stats.auto_compact_active_tokens >= built.stats.auto_compact_token_limit, "scaled calibrated usage still exceeds 75% limit");
+    assert.equal(built.decisions.auto_compact_token_limit_reached, true, "calibrated usage still triggers auto-compact");
+  }
+
+  // (c) Without pruning, a genuine context shrink below anchorLocal still
+  // triggers `current_estimate_below_anchor` as before.
+  {
+    const store = await C13.store(tmp, "c");
+    await C13.plainTurn(store, 1, 200);
+    const cm = new ContextManager({
+      estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 5000 })),
+      toolOutputPruning: { enabled: false },
+    });
+    const base = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    const anchored = attachContextAnchor(
+      normalizeSamplingUsage(
+        { input_tokens: 4500, output_tokens: 5 },
+        { samplingKind: "assistant", contextWindowTokens: 5000 },
+      ),
+      {
+        contextStats: { ...base.stats, estimated_input_tokens: base.stats.estimated_input_tokens + 500 },
+        model: "c13-model",
+        compactGeneration: await store.getCompactGeneration(),
+      },
+    );
+    await store.persistSamplingUsage(anchored);
+    const built = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(built.stats.auto_compact_anchor_usable, false);
+    assert.equal(built.stats.auto_compact_anchor_fallback_reason, "current_estimate_below_anchor");
+  }
+});
+
+test("C13 P0-3: consecutive compactions start from the prior retained tail instead of boundaryIndex + 1", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p0-3-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = await C13.store(tmp, "s");
+  const chunk = "u".repeat(2800);
+  const addTurn = async turn => {
+    await store.persistUserInput(`turn ${turn} question UNIQUE_${turn} ${chunk}`);
+    await store.persistMessage("assistant", `turn ${turn} answer about ${chunk}`);
+  };
+  for (let turn = 1; turn <= 5; turn += 1) await addTurn(turn);
+
+  const svc = new CompactionService();
+  const cm = new ContextManager();
+  const echoClient = {
+    async create(messages) {
+      const found = [...JSON.stringify(messages).matchAll(/UNIQUE_(\d+)/g)].map(m => m[1]);
+      return {
+        content: `SUMMARY covers ${[...new Set(found)].sort().join(",")}`,
+        tool_calls: [],
+        usage: null,
+        reasoning_content: null,
+        finish_reason: "stop",
+      };
+    },
+  };
+
+  // Compaction #1 (auto): compacts early turns, retains a recent tail window.
+  const b1 = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+  const r1 = await svc.compactAsync(store, b1.internal_messages, echoClient, {
+    reason: "auto",
+    phase: "mid_turn",
+    contextStats: { context_window_tokens: 100000 },
+  });
+  const raw1 = await store.loadMessages();
+  const cut1 = r1.source.message_end_index_exclusive;
+  const boundaryIndex1 = raw1.findIndex(m => isCompactBoundaryMessage(m));
+  assert.ok(cut1 < boundaryIndex1, "compaction #1 retained a tail window");
+  assert.equal(r1.source.message_start_index, 0);
+  const retainedBy1 = [...JSON.stringify(raw1.slice(cut1, boundaryIndex1)).matchAll(/UNIQUE_(\d+)/g)].map(m => Number(m[1]));
+  assert.deepEqual(retainedBy1, [4, 5], "compaction #1 retained turns 4 and 5");
+
+  // Compaction #2 (auto, fallback): MUST start at cut1 (not boundaryIndex1 + 1)
+  // so turns 4 & 5 are compacted into fallback handoff #2 instead of vanishing.
+  for (let turn = 6; turn <= 8; turn += 1) await addTurn(turn);
+  const b2 = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+  const r2 = await svc.compactAsync(store, b2.internal_messages, C13.failClient(), {
+    reason: "auto",
+    phase: "mid_turn",
+    contextStats: { context_window_tokens: 100000 },
+  });
+  assert.equal(r2.strategy, "deterministic_fallback");
+  assert.equal(
+    r2.source.message_start_index,
+    cut1,
+    "compaction #2 must start at the uncompacted tail retained by compaction #1",
+  );
+  assert.notEqual(r2.source.message_start_index, boundaryIndex1 + 1);
+  const raw2 = await store.loadMessages();
+  const cut2 = r2.source.message_end_index_exclusive;
+  const boundaryIndex2 = raw2.findLastIndex(m => isCompactBoundaryMessage(m));
+  assert.ok(cut2 < boundaryIndex2, "compaction #2 also retained a tail window");
+  const retainedBy2 = [...JSON.stringify(raw2.slice(cut2, boundaryIndex2)).matchAll(/UNIQUE_(\d+)/g)].map(m => Number(m[1]));
+  assert.deepEqual(retainedBy2, [7, 8], "compaction #2 retained turns 7 and 8");
+
+  const h2 = String(r2.handoff_message.content);
+  for (const turn of [...retainedBy1, 6]) {
+    assert.ok(h2.includes(`UNIQUE_${turn}`), `fallback handoff #2 covers retained turn ${turn}`);
+  }
+  for (const turn of retainedBy2) {
+    assert.ok(!h2.includes(`UNIQUE_${turn}`), `fallback handoff #2 does not duplicate retained tail turn ${turn}`);
+  }
+
+  const after2 = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+  assert.equal(validateCompactHandoffBoundary(after2.messages).ok, true, "boundary stays valid after 2 compactions");
+  assert.equal(after2.messages.some(m => isCompactBoundaryMessage(m)), false, "boundary markers never leak into projected view");
+
+  // Compaction #3 (auto, fallback) with only 1 new turn added: verifies
+  // multi-round continuity even when the new retained tail crosses boundaryIndex2.
+  await addTurn(9);
+  const b3 = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+  const r3 = await svc.compactAsync(store, b3.internal_messages, C13.failClient(), {
+    reason: "auto",
+    phase: "mid_turn",
+    contextStats: { context_window_tokens: 100000 },
+  });
+  assert.equal(r3.source.message_start_index, cut2, "compaction #3 starts at compaction #2's retained tail");
+  const h3 = String(r3.handoff_message.content);
+  assert.ok(h3.includes("UNIQUE_7"), "compaction #3 compacts turn 7 retained by compaction #2");
+  const after3 = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+  assert.equal(validateCompactHandoffBoundary(after3.messages).ok, true, "boundary stays valid after 3 compactions");
+  const view3 = JSON.stringify(after3.messages);
+  assert.ok(view3.includes("UNIQUE_8") && view3.includes("UNIQUE_9"), "latest two turns stay verbatim after compaction #3");
+  assert.equal(after3.messages.some(m => isCompactBoundaryMessage(m)), false, "old boundary marker skipped across retained tail");
+});
+
+test("C13 P0-4: synthetic user messages never pierce protectedTurns or retentionTurns", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p0-4-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  // (a) Pruning: a burst of synthetic user-role messages after the active
+  // turn must not push that turn's tool output out of the protected window.
+  {
+    const store = await C13.store(tmp, "a");
+    for (let i = 0; i < 6; i += 1) await C13.toolTurn(store, i, "x".repeat(2800));
+    await store.persistUserInput("REAL active prompt");
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: "call_active", name: "search_code", raw_args: "{}" }] },
+    });
+    const now = store.nowIso();
+    const activeOut = "ACTIVE_TURN_OUTPUT " + "y".repeat(3600);
+    await store.persistToolCall("call_active", "search_code", {}, "{}", now, now, activeOut, activeOut);
+    await store.persistMessage("tool", "", { toolCallId: "call_active", toolName: "search_code" });
+    await store.persistMessage(
+      "user",
+      '<runtime_notification kind="task_completed">\n{}\n</runtime_notification>',
+      { meta: { kind: "task_notification", event_ids: ["e1"] } },
+    );
+    await store.persistMessage(
+      "user",
+      '<skill_content name="deploy" location="/x/SKILL.md">\nbody\n</skill_content>',
+      { meta: { kind: "skill_snapshot" } },
+    );
+    await store.persistMessage("user", "Delegated work settled:\n- m · delivered: done", {
+      meta: { kind: "team_delivery" },
+    });
+    await store.persistMessage("user", '<runtime_notification kind="plan_guard">\nstep\n</runtime_notification>', {
+      meta: { kind: "plan_guard" },
+    });
+    await store.persistMessage("user", "Continue the active goal below.\n\n<goal_objective>\ng\n</goal_objective>", {
+      meta: { kind: "goal_checkpoint" },
+    });
+    const cm = new ContextManager({
+      estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 1000 })),
+    });
+    const built = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(built.stats.tool_output_pruning?.applied, true, "older turns still get folded");
+    const active = built.messages.find(m => m.role === "tool" && m.tool_call_id === "call_active");
+    assert.ok(active, "active turn tool row is present");
+    assert.equal(String(active.content), activeOut, "active turn output is never pruned by synthetic messages");
+    const c5 = built.messages.find(m => m.role === "tool" && m.tool_call_id === "call_5");
+    assert.equal(String(c5.content).length, 2800, "previous real turn (q5) stays verbatim under protectedTurns=3");
+  }
+
+  // (b) Tail window: a mid-turn notification must not split the real user
+  // prompt from its tool loop. Size turn 2 so only turn 3 fits inside the
+  // 12% tail budget (1200 tokens at window=10000); if `<runtime_notification>`
+  // were mistakenly treated as a turn boundary, `retentionCut` would cut at
+  // the notification instead of `REAL PROMPT`.
+  {
+    const store = await C13.store(tmp, "b");
+    await C13.plainTurn(store, 1, 2000);
+    await C13.plainTurn(store, 2, 2000);
+    await store.persistUserInput("REAL PROMPT " + "u".repeat(600));
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: "c1", name: "search_code", raw_args: "{}" }] },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall("c1", "search_code", {}, "{}", now, now, "T".repeat(600), "T".repeat(600));
+    await store.persistMessage("tool", "", { toolCallId: "c1", toolName: "search_code" });
+    await store.persistMessage(
+      "user",
+      '<runtime_notification kind="task_completed">\n{}\n</runtime_notification>',
+      { meta: { kind: "task_notification", event_ids: ["e1"] } },
+    );
+    await store.persistMessage("assistant", "continued after notification");
+    const svc = new CompactionService();
+    const cm = new ContextManager();
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const rawBefore = await store.loadMessages();
+    const r = await svc.compactAsync(store, b.internal_messages, C13.okClient(), {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 10000 },
+    });
+    const raw = await store.loadMessages();
+    const cut = r.source.message_end_index_exclusive;
+    assert.ok(cut < rawBefore.length, "a tail window is retained");
+    const retained = raw.slice(cut).filter(m => !isCompactBoundaryMessage(m));
+    const firstRetained = retained[0];
+    assert.ok(
+      firstRetained.role === "user" && String(firstRetained.content).startsWith("REAL PROMPT"),
+      `tail window must start at REAL PROMPT, got ${firstRetained.role}:${String(firstRetained.content).slice(0, 30)}`,
+    );
+    assert.ok(
+      retained.some(m => m.role === "user" && String(m.content).startsWith("<runtime_notification")),
+      "mid-turn notification stays attached to its real turn",
+    );
+    assert.ok(
+      retained.some(m => m.role === "tool" && m.tool_call_id === "c1") &&
+        retained.some(m => m.role === "assistant" && m.meta?.tool_calls?.length > 0),
+      "assistant(tool_calls) and tool(c1) stay paired inside the retained turn",
+    );
+    const after = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(validateCompactHandoffBoundary(after.messages).ok, true);
+  }
+});
+
+test("C13 P1-1: quantized pruning watermark keeps the folded prefix byte-identical between epochs", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p1-1-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = await C13.store(tmp, "s");
+  for (let i = 0; i < 6; i += 1) await C13.toolTurn(store, i, "x".repeat(2800));
+  const cm = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 1000 })),
+  });
+  const snap = async () => (await cm.buildMessagesAsync(store, { includeSkillCatalog: false })).messages;
+  const foldedIds = msgs =>
+    msgs
+      .filter(m => m.role === "tool" && String(m.content).startsWith("[tool output pruned"))
+      .map(m => m.tool_call_id);
+
+  // Epoch 2 (stepTurns=3, protectedTurns=3): turns n=7, 8, 9 share the exact
+  // same watermark (`prunedTurns = 4`, folding call_0..call_3) and keep the
+  // entire prior message prefix byte-identical (KV-cache friendly).
+  await C13.plainTurn(store, 100); // n=7
+  const n7 = await snap();
+  await C13.plainTurn(store, 101); // n=8
+  const n8 = await snap();
+  await C13.plainTurn(store, 102); // n=9
+  const n9 = await snap();
+
+  assert.deepEqual(foldedIds(n7), ["call_0", "call_1", "call_2", "call_3"]);
+  assert.deepEqual(foldedIds(n8), foldedIds(n7), "watermark holds across turn n=7 -> n=8");
+  assert.deepEqual(foldedIds(n9), foldedIds(n7), "watermark holds across turn n=8 -> n=9");
+  assert.equal(
+    JSON.stringify(n8.slice(0, n7.length)),
+    JSON.stringify(n7),
+    "entire prior prefix is byte-identical from n=7 to n=8",
+  );
+  assert.equal(
+    JSON.stringify(n9.slice(0, n8.length)),
+    JSON.stringify(n8),
+    "entire prior prefix is byte-identical from n=8 to n=9",
+  );
+
+  // Crossing into Epoch 3 (n=10, 11, 12): watermark advances once at n=10 and
+  // holds byte-identical again across n=10 -> n=11 -> n=12.
+  await C13.plainTurn(store, 103); // n=10
+  const n10 = await snap();
+  await C13.plainTurn(store, 104); // n=11
+  const n11 = await snap();
+  await C13.plainTurn(store, 105); // n=12
+  const n12 = await snap();
+
+  assert.deepEqual(foldedIds(n10), ["call_0", "call_1", "call_2", "call_3", "call_4", "call_5"]);
+  assert.deepEqual(foldedIds(n11), foldedIds(n10), "watermark holds across turn n=10 -> n=11");
+  assert.deepEqual(foldedIds(n12), foldedIds(n10), "watermark holds across turn n=11 -> n=12");
+  assert.equal(JSON.stringify(n11.slice(0, n10.length)), JSON.stringify(n10));
+  assert.equal(JSON.stringify(n12.slice(0, n11.length)), JSON.stringify(n11));
+});
+
+test("C13 P1-2: Active Truth skips failed calls, normalizes paths, merges raw meta, and carries forward across 3 fallback compactions", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p1-2-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  // (a) Accuracy: failed write_file excluded, ./foo == foo, edit-only => "None recorded."
+  {
+    const store = await C13.store(tmp, "a");
+    await store.persistUserInput("write reports");
+    await store.persistMessage("assistant", "", {
+      meta: {
+        tool_calls: [
+          { id: "w_fail", name: "write_file", raw_args: '{"path":"./FAILED.md"}' },
+          { id: "w_ok", name: "write_file", raw_args: '{"path":"./report/STATE.md"}' },
+          { id: "e_ok", name: "edit_file", raw_args: '{"path":"report/STATE.md"}' },
+        ],
+      },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall("w_fail", "write_file", { path: "./FAILED.md" }, '{"path":"./FAILED.md"}', now, now, '{"ok":false,"error":"EACCES"}', '{"ok":false,"error":"EACCES"}');
+    await store.persistToolCall("w_ok", "write_file", { path: "./report/STATE.md" }, '{"path":"./report/STATE.md"}', now, now, '{"ok":true}', '{"ok":true}');
+    await store.persistToolCall("e_ok", "edit_file", { path: "report/STATE.md" }, '{"path":"report/STATE.md"}', now, now, '{"ok":true}', '{"ok":true}');
+    for (const id of ["w_fail", "w_ok", "e_ok"]) {
+      await store.persistMessage("tool", "", { toolCallId: id, toolName: "t" });
+    }
+    const svc = new CompactionService();
+    // raw path (meta.tool_calls only)
+    const raw = await store.loadMessages();
+    const viaRaw = svc.buildCompaction(raw, { toolRecords: await store.getToolRecords(), keepRecentTokens: 0 });
+    const truthRaw = C13.truth(viaRaw.handoff_message.content);
+    assert.doesNotMatch(truthRaw, /FAILED\.md/, "failed write_file never becomes ACTIVE");
+    assert.match(truthRaw, /- report\/STATE\.md \(latest mutation: edit_file\)/, "paths normalized and merged per file");
+    assert.equal((truthRaw.match(/report\/STATE\.md \(latest mutation/g) || []).length, 1, "./report/STATE.md and report/STATE.md are one file");
+    assert.match(truthRaw, /- versions of report\/STATE\.md written before the latest write_file/);
+    // projected path via compactAsync fallback
+    const cm = new ContextManager();
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const r = await svc.compactAsync(store, b.internal_messages, C13.failClient(), {
+      reason: "manual",
+      phase: "manual",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    const truthProjected = C13.truth(r.handoff_message.content);
+    assert.doesNotMatch(truthProjected, /FAILED\.md/);
+    assert.match(truthProjected, /- report\/STATE\.md \(latest mutation: edit_file\)/);
+    assert.equal((truthProjected.match(/report\/STATE\.md \(latest mutation/g) || []).length, 1);
+  }
+
+  // (b) P2-3: edit-only mutations emit "None recorded." under SUPERSEDED.
+  {
+    const store = await C13.store(tmp, "b");
+    await store.persistUserInput("edit only");
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: "e1", name: "edit_file", raw_args: '{"path":"./c.md"}' }] },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall("e1", "edit_file", { path: "./c.md" }, '{"path":"./c.md"}', now, now, '{"ok":true}', '{"ok":true}');
+    await store.persistMessage("tool", "", { toolCallId: "e1", toolName: "edit_file" });
+    const svc = new CompactionService();
+    const raw = await store.loadMessages();
+    const rec = svc.buildCompaction(raw, { toolRecords: await store.getToolRecords(), keepRecentTokens: 0 });
+    const truth = C13.truth(rec.handoff_message.content);
+    assert.match(truth, /- c\.md \(latest mutation: edit_file\)/);
+    assert.match(truth, /SUPERSEDED \/ DO NOT USE: replaced content that must not be cited again:\n- None recorded\./);
+  }
+
+  // (c) Continuity across 3 consecutive fallback compactions.
+  {
+    const store = await C13.store(tmp, "c");
+    const svc = new CompactionService();
+    const cm = new ContextManager();
+    const seen = [];
+    for (let round = 1; round <= 3; round += 1) {
+      await store.persistUserInput(`round ${round} request ` + "lorem ipsum dolor sit amet ".repeat(120));
+      await store.persistMessage("assistant", "", {
+        meta: { tool_calls: [{ id: `w${round}`, name: "write_file", raw_args: JSON.stringify({ path: `./artifacts/R${round}.md` }) }] },
+      });
+      const now = store.nowIso();
+      await store.persistToolCall(`w${round}`, "write_file", {}, "{}", now, now, '{"ok":true}', '{"ok":true}');
+      await store.persistMessage("tool", "", { toolCallId: `w${round}`, toolName: "write_file" });
+      await store.persistMessage("assistant", `round ${round} done ` + "result text ".repeat(150));
+      const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+      const r = await svc.compactAsync(store, b.internal_messages, C13.failClient(), {
+        reason: "manual",
+        phase: "manual",
+        contextStats: { context_window_tokens: 100000 },
+      });
+      assert.equal(r.strategy, "deterministic_fallback");
+      seen.push(C13.truth(r.handoff_message.content));
+    }
+    for (const [i, truth] of seen.entries()) {
+      const round = i + 1;
+      for (let k = 1; k <= round; k += 1) {
+        assert.ok(truth.includes(`- artifacts/R${k}.md (latest mutation: write_file)`), `round ${round} keeps R${k} active`);
+      }
+      for (let k = 1; k <= round; k += 1) {
+        assert.ok(truth.includes(`- versions of artifacts/R${k}.md written before the latest write_file`), `round ${round} keeps R${k} superseded line`);
+      }
+      assert.equal((truth.match(/\(latest mutation: write_file\)/g) || []).length, round, "no duplicated entries");
+    }
+  }
+
+  // (d) latestPinnedUserRequests must use the newest (outermost) section.
+  {
+    const store = await C13.store(tmp, "d");
+    await store.persistUserInput("old");
+    await store.persistMessage("assistant", "ack");
+    await store.persistMessage("user", "Delegated work settled:\n- m · delivered: done", { meta: { kind: "team_delivery" } });
+    const handoff = [
+      "Context compacted.",
+      "Previous compact handoff:",
+      "User's original requests (verbatim):",
+      "- OLDER-NESTED-REQUEST",
+      "Latest assistant message:",
+      "x",
+      "User's original requests (verbatim):",
+      "- NEWEST-OUTER-REQUEST",
+      "## Current goal",
+      "g",
+    ].join("\n");
+    await store.persistCompaction({
+      strategy: "llm_inline",
+      source: { message_start_index: 0, message_end_index_exclusive: 2 },
+      handoff_message: { role: "assistant", content: handoff },
+      usage: {},
+    });
+    const built = await new ContextManager().buildMessagesAsync(store, { deliveryWake: true });
+    const anchor = String(built.messages[built.messages.length - 1].content);
+    assert.ok(anchor.includes("- NEWEST-OUTER-REQUEST"), "newest outer section wins");
+    assert.ok(!anchor.includes("OLDER-NESTED-REQUEST"), "older nested copy is ignored");
+  }
+});
+
+test("C13 P1-3: tail sizing counts missing tool rows and image attachments; recentStart matches from the tail", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p1-3-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const svc = new CompactionService();
+  const cm = new ContextManager();
+
+  // (a) A huge tool record without a role:"tool" row must be sized in.
+  {
+    const store = await C13.store(tmp, "a");
+    for (let turn = 1; turn <= 3; turn += 1) await C13.plainTurn(store, turn);
+    await C13.toolTurn(store, 9, "Q".repeat(42000), { toolRow: false });
+    const rawCountBefore = (await store.loadMessages()).length;
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const r = await svc.compactAsync(store, b.internal_messages, C13.okClient(), {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    assert.equal(
+      r.source.message_end_index_exclusive,
+      rawCountBefore,
+      "missing-tool-row output must force the full-fold fallback",
+    );
+  }
+
+  // (b) Image attachments on the latest turn must be sized / budgeted.
+  {
+    const store = await C13.store(tmp, "b");
+    for (let turn = 1; turn <= 3; turn += 1) await C13.plainTurn(store, turn);
+    const attachments = Array.from({ length: 9 }, (_, i) => ({
+      path: `attachments/${i.toString(16).repeat(64)}.png`,
+      mime_type: "image/png",
+      width: 2000,
+      height: 2000,
+      size_bytes: 1000,
+    }));
+    await C13.toolTurn(store, 11, '{"ok":true}', { attachments });
+    const rawCountBefore = (await store.loadMessages()).length;
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const r = await svc.compactAsync(store, b.internal_messages, C13.okClient(), {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    assert.equal(
+      r.source.message_end_index_exclusive,
+      rawCountBefore,
+      "latest-turn image attachments exceeding the request budget must force the full-fold fallback",
+    );
+  }
+
+  // (c) recentStart must match the contiguous retained suffix from the tail,
+  // never jumping back to an earlier turn that shares the same tool_call_id.
+  {
+    const store = await C13.store(tmp, "c");
+    const addReuseTurn = async (turn, callId) => {
+      await store.persistUserInput(`turn ${turn} question ` + "u".repeat(2800));
+      await store.persistMessage("assistant", "", {
+        meta: { tool_calls: [{ id: callId, name: "search_code", raw_args: "{}" }] },
+      });
+      const now = store.nowIso();
+      await store.persistToolCall(callId, "search_code", {}, "{}", now, now, `out-${turn}`, `out-${turn}`);
+      await store.persistMessage("tool", "", { toolCallId: callId, toolName: "search_code" });
+      await store.persistMessage("assistant", `turn ${turn} answer ` + "u".repeat(2800));
+    };
+    await addReuseTurn(1, "unique_1");
+    await addReuseTurn(2, "unique_2");
+    await addReuseTurn(3, "unique_3");
+    await addReuseTurn(4, "unique_4");
+    await addReuseTurn(5, "unique_5");
+
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    // Simulate a reused tool_call_id appearing in Turn 1's projected tool row:
+    // findIndex() would jump all the way back to Turn 1, whereas tail matching
+    // stays strictly on the contiguous retained suffix (Turns 4 & 5).
+    const ctx = b.internal_messages.map(m =>
+      m.role === "tool" && m.tool_call_id === "unique_1" ? { ...m, tool_call_id: "unique_5" } : { ...m },
+    );
+    const rawCountBefore = (await store.loadMessages()).length;
+    let captured = null;
+    const client = {
+      async create(messages) {
+        captured = messages;
+        return { content: "H", tool_calls: [], usage: null, reasoning_content: null, finish_reason: "stop" };
+      },
+    };
+    const r = await svc.compactAsync(store, ctx, client, {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    const cut = r.source.message_end_index_exclusive;
+    assert.ok(cut < rawCountBefore, "tail window retained");
+    const payload = JSON.parse(
+      String(captured[1].content).split("Compression corpus JSON:\n").slice(1).join("Compression corpus JSON:\n"),
+    );
+    const expectedRetained = rawCountBefore - cut;
+    assert.equal(
+      payload.retained_recent_messages.length,
+      expectedRetained,
+      "retained_recent_messages is exactly the retained suffix, not matched at Turn 1's duplicate tool_call_id",
+    );
+    assert.equal(payload.retained_recent_messages[0].role, "user");
+    assert.ok(
+      String(payload.retained_recent_messages[0].content).startsWith("turn 4 question"),
+      "retained suffix starts cleanly at turn 4",
+    );
+    assert.ok(
+      JSON.stringify(payload.history).includes("turn 2 question"),
+      "earlier turns (turn 2, 3) stay in history to summarize instead of being misclassified as retained",
+    );
+  }
+
+  // (d) Fallback excludes the retained tail from toolIds / lastAssistant, and the boundary is valid.
+  {
+    const store = await C13.store(tmp, "d");
+    const chunk = "u".repeat(2800);
+    for (let turn = 1; turn <= 5; turn += 1) {
+      await store.persistUserInput(`turn ${turn} question ${chunk}`);
+      await store.persistMessage("assistant", "", {
+        meta: { tool_calls: [{ id: `t${turn}`, name: "search_code", raw_args: "{}" }] },
+      });
+      const now = store.nowIso();
+      await store.persistToolCall(`t${turn}`, "search_code", {}, "{}", now, now, `out ${turn}`, `out ${turn}`);
+      await store.persistMessage("tool", "", { toolCallId: `t${turn}`, toolName: "search_code" });
+      await store.persistMessage("assistant", `turn ${turn} answer ${chunk}`);
+    }
+    const rawCountBefore = (await store.loadMessages()).length;
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const r = await svc.compactAsync(store, b.internal_messages, C13.failClient(), {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 100000 },
+    });
+    const raw = await store.loadMessages();
+    const cut = r.source.message_end_index_exclusive;
+    assert.ok(cut < rawCountBefore, "tail retained");
+    const tailCalls = raw
+      .slice(cut)
+      .filter(m => !isCompactBoundaryMessage(m))
+      .flatMap(m => (m.meta?.tool_calls || []).map(c => String(c.id)));
+    assert.ok(tailCalls.length > 0, "retained tail has tool calls");
+    for (const id of r.source.tool_call_ids) {
+      assert.ok(!tailCalls.includes(id), `toolIds exclude retained-tail call ${id}`);
+    }
+    const h = String(r.handoff_message.content);
+    assert.ok(!h.includes("turn 4 answer"), "retained tail turns are not summarized into the fallback handoff");
+    assert.ok(!h.includes("turn 5 answer"), "latest retained turn is not summarized into the fallback handoff");
+    const after = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(validateCompactHandoffBoundary(after.messages).ok, true, "persisted boundary is valid");
+    assert.ok(JSON.stringify(after.messages).includes("turn 4 question"), "retained turns remain verbatim in the view");
+  }
+
+  // (e) An orphaned tool row inside the candidate tail degrades to full-fold so
+  // an invalid compaction boundary is never persisted.
+  {
+    const store = await C13.store(tmp, "e");
+    await C13.plainTurn(store, 1, 5000);
+    await store.persistUserInput("turn 2 " + "u".repeat(5000));
+    await store.persistMessage("assistant", "", {
+      meta: { tool_calls: [{ id: "orphan_call", name: "search_code", raw_args: "{}" }] },
+    });
+    const now = store.nowIso();
+    await store.persistToolCall("orphan_call", "search_code", {}, "{}", now, now, "ok", "ok");
+    // Malformed ordering: new user prompt arrives before the tool row. Turn 2
+    // alone exceeds the 12% tail budget (1200 tokens at window=10000), so
+    // retentionCut proposes cutting at turn 3 (splitting assistant(tool_calls)
+    // from tool(orphan_call)), which boundary validation must degrade to full-fold.
+    await store.persistUserInput("turn 3");
+    await store.persistMessage("tool", "", { toolCallId: "orphan_call", toolName: "search_code" });
+    await store.persistMessage("assistant", "done");
+
+    const rawCountBefore = (await store.loadMessages()).length;
+    const b = await cm.buildMessagesAsync(store, { includeSkillCatalog: false, includeIds: true });
+    const r = await svc.compactAsync(store, b.internal_messages, C13.okClient(), {
+      reason: "auto",
+      phase: "mid_turn",
+      contextStats: { context_window_tokens: 10000 },
+    });
+    assert.equal(
+      r.source.message_end_index_exclusive,
+      rawCountBefore,
+      "invalid tail cut with orphaned tool row degrades to full-fold",
+    );
+    const after = await cm.buildMessagesAsync(store, { includeSkillCatalog: false });
+    assert.equal(validateCompactHandoffBoundary(after.messages).ok, true, "persisted full-fold boundary is valid");
+  }
+});
+
+test("C13 P2-1: /context breakdown stays consistent with post-pruning estimated_total", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-c13-p2-1-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const store = await C13.store(tmp, "s");
+  for (let i = 0; i < 6; i += 1) await C13.toolTurn(store, i, "x".repeat(2800));
+  for (const i of [1, 2, 3, 4]) await C13.plainTurn(store, 100 + i, 700);
+  const client = new ScriptedCompactChatClient({ streamSteps: [{ text: "ok" }] });
+  const cm = new ContextManager({
+    estimator: new ContextEstimator(new ContextBudget({ contextWindowTokens: 10000 })),
+  });
+  const runtime = new AgentRuntime({ turnRunner: C13.runner(client, cm), sessionStore: store });
+  const events = [];
+  for await (const ev of runtime.runTurn({ query: "go" })) events.push(ev);
+  await store.flushContextBreakdown();
+  const meta = await store.getMetadata();
+  const cb = events.find(e => e.type === "context_built");
+  const bk = meta.latest_context_breakdown;
+  assert.ok(bk, "breakdown persisted");
+  assert.equal(events.some(e => e.type === "context_compacted"), false, "no compaction fired in this scenario");
+  assert.equal(bk.estimated_total, cb.stats.estimated_input_tokens, "breakdown total equals context_built estimated_input_tokens (post-pruning)");
+  const sum = bk.sections.reduce((a, s) => a + s.tokens, 0);
+  assert.ok(Math.abs(sum - bk.estimated_total) <= 2, `sections sum (${sum}) reconciles with estimated_total (${bk.estimated_total})`);
+  const toolSections = bk.sections.filter(s => String(s.key).startsWith("tool:"));
+  assert.ok(toolSections.length > 0, "tool sections are present");
+  assert.equal(bk.tool_output_pruning?.applied, true, "breakdown reflects that pruning ran");
+});
+
+test("C13 P2-2: pruning net charsSaved, surrogate-safe preview, NaN/zero guards, and Anthropic is_error", async t => {
+  const mk = (oldContent, activeContent = null) => [
+    { role: "user", content: "u1" },
+    { role: "assistant", tool_calls: [{ id: "c1", function: { name: "t", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: oldContent },
+    { role: "user", content: "u2" },
+    { role: "assistant", content: "a" },
+    { role: "user", content: "u3" },
+    { role: "assistant", content: "a" },
+    { role: "user", content: "u4" },
+    { role: "assistant", content: "a" },
+    { role: "user", content: "u5" },
+    ...(activeContent !== null
+      ? [
+          { role: "assistant", tool_calls: [{ id: "c_active", function: { name: "t", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "c_active", content: activeContent },
+        ]
+      : [{ role: "assistant", content: "a" }]),
+  ];
+  const est = new ContextEstimator(new ContextBudget({ contextWindowTokens: 1 })).estimateMessages([]);
+  const pressure = { ...est, estimated_input_tokens: 100 };
+
+  // Net charsSaved accounts for placeholder overhead, and folding is skipped
+  // whenever the placeholder would be >= the original content.
+  {
+    const mgr = new ContextManager({ toolOutputPruning: { protectedTurns: 3, stepTurns: 1 } });
+    const big = "x".repeat(2101);
+    const r = mgr.pruneToolOutputsForRequest(mk(big), pressure, 1);
+    assert.ok(r, "folded");
+    const placeholder = String(r.messages[2].content);
+    assert.equal(r.charsSaved, big.length - placeholder.length, "charsSaved is net of placeholder overhead");
+    assert.ok(r.charsSaved > 0);
+
+    const lowMinMgr = new ContextManager({
+      toolOutputPruning: { protectedTurns: 3, stepTurns: 1, minChars: 10, previewChars: 200 },
+    });
+    const tiny = "y".repeat(60);
+    assert.equal(
+      lowMinMgr.pruneToolOutputsForRequest(mk(tiny), pressure, 1),
+      null,
+      "skips folding when placeholder overhead >= original length",
+    );
+  }
+
+  // Surrogate-safe preview: both odd-offset prefix + even previewChars AND
+  // even-aligned emoji + odd previewChars split right inside a surrogate pair
+  // if naively sliced with String.prototype.slice.
+  {
+    const mgrOddOffset = new ContextManager({
+      toolOutputPruning: { protectedTurns: 3, stepTurns: 1, previewChars: 240 },
+    });
+    const oddEmoji = "a" + "😀".repeat(1300);
+    assert.equal(oddEmoji.slice(0, 240).isWellFormed(), false, "naive slice breaks UTF-16 surrogate pair");
+    const r1 = mgrOddOffset.pruneToolOutputsForRequest(mk(oddEmoji), pressure, 1);
+    const preview1 = String(r1.messages[2].content).split("--- preview ---\n")[1];
+    assert.ok(preview1.length > 0 && preview1.length < 240);
+    assert.equal(/[\ud800-\udbff]$/.test(preview1), false, "preview never ends on a lone high surrogate");
+    assert.ok(preview1.isWellFormed(), "preview is well-formed UTF-16");
+
+    const mgrOddLimit = new ContextManager({
+      toolOutputPruning: { protectedTurns: 3, stepTurns: 1, previewChars: 241 },
+    });
+    const evenEmoji = "😀".repeat(1300);
+    assert.equal(evenEmoji.slice(0, 241).isWellFormed(), false, "naive odd-limit slice breaks surrogate pair");
+    const r2 = mgrOddLimit.pruneToolOutputsForRequest(mk(evenEmoji), pressure, 1);
+    const preview2 = String(r2.messages[2].content).split("--- preview ---\n")[1];
+    assert.ok(preview2.length === 240 && preview2.isWellFormed());
+  }
+
+  // NaN / 0 / negative guards: active turn is NEVER pruned, and NaN options
+  // fall back to safe finite defaults.
+  {
+    const content = "x".repeat(3000);
+    const activeContent = "ACTIVE_MUST_STAY " + "z".repeat(3000);
+    const nanMgr = new ContextManager({
+      toolOutputPruning: {
+        protectedTurns: NaN,
+        softPercent: NaN,
+        minChars: NaN,
+        previewChars: NaN,
+        stepTurns: NaN,
+      },
+    });
+    const zeroMgr = new ContextManager({ toolOutputPruning: { protectedTurns: 0 } });
+    const negMgr = new ContextManager({ toolOutputPruning: { protectedTurns: -5 } });
+    for (const [label, mgr] of [
+      ["NaN", nanMgr],
+      ["zero", zeroMgr],
+      ["negative", negMgr],
+    ]) {
+      const r = mgr.pruneToolOutputsForRequest(mk(content, activeContent), pressure, 1);
+      assert.ok(r, `${label}: old eligible turns can still fold`);
+      const activeMsg = r.messages.find(m => m.role === "tool" && m.tool_call_id === "c_active");
+      assert.equal(String(activeMsg.content), activeContent, `${label}: active turn output is never pruned`);
+
+      // Single-turn conversation: must return null (active turn protected).
+      const singleTurn = [
+        { role: "user", content: "only turn" },
+        { role: "assistant", tool_calls: [{ id: "c_only", function: { name: "t", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c_only", content: activeContent },
+      ];
+      assert.equal(
+        mgr.pruneToolOutputsForRequest(singleTurn, pressure, 1),
+        null,
+        `${label}: 1-turn session never prunes its active turn`,
+      );
+    }
+  }
+
+  // Anthropic is_error must survive pruning of a failed JSON tool output,
+  // without leaking an `is_error` property onto OpenAI-compatible tool messages.
+  {
+    const { AnthropicMessagesClient } = await import("../dist/infrastructure/llm/anthropic-messages.js");
+    const prevFetch = globalThis.fetch;
+    let body = null;
+    globalThis.fetch = async (_url, init = {}) => {
+      body = JSON.parse(String(init.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    t.after(() => {
+      globalThis.fetch = prevFetch;
+    });
+    const anthropic = new AnthropicMessagesClient({ apiKey: "k", model: "claude-x" });
+    const failed = JSON.stringify({
+      ok: false,
+      tool: "bash",
+      error_type: "PermissionDenied",
+      error: "Permission denied: " + "z".repeat(2300),
+    });
+    const blockOf = () =>
+      body.messages
+        .flatMap(m => (Array.isArray(m.content) ? m.content : []))
+        .find(b => b.type === "tool_result");
+    await anthropic.create(mk(failed));
+    assert.equal(blockOf().is_error, true, "unpruned failed output is flagged");
+
+    const pm = new ContextManager({ toolOutputPruning: { protectedTurns: 3, stepTurns: 1 } });
+    const prunedView = pm.pruneToolOutputsForRequest(mk(failed), pressure, 1);
+    assert.ok(prunedView);
+    assert.equal("is_error" in prunedView.messages[2], false, "does not add non-standard is_error field to OpenAI message object");
+    const prunedPayload = JSON.parse(String(prunedView.messages[2].content));
+    assert.equal(prunedPayload.ok, false);
+    assert.equal(prunedPayload.error_type, "PermissionDenied");
+    await anthropic.create(prunedView.messages);
+    assert.equal(blockOf().is_error, true, "pruned failed output keeps Anthropic tool_result.is_error=true");
+
+    // Successful JSON output must NOT be flagged before or after pruning.
+    const okOut = JSON.stringify({ ok: true, tool: "bash", output: "z".repeat(2300) });
+    await anthropic.create(mk(okOut));
+    assert.ok(!blockOf().is_error);
+    const prunedOk = pm.pruneToolOutputsForRequest(mk(okOut), pressure, 1);
+    assert.ok(prunedOk);
+    await anthropic.create(prunedOk.messages);
+    assert.ok(!blockOf().is_error, "pruned successful output is not flagged as error");
+  }
+});
+
+test("C13 prompts: buildCompactPrompt instructs carrying forward and updating ACTIVE / SUPERSEDED entries", () => {
+  const [system, user] = buildCompactPrompt(JSON.stringify({ history: [], retained_recent_messages: [] }));
+  assert.match(String(system.content), /carry forward and update its still-valid ACTIVE and\s+SUPERSEDED \/ DO NOT USE entries/);
+  assert.match(String(user.content), /carry forward and update still-valid entries from any\s+previous handoff/);
+  assert.match(String(user.content), /carried forward\s+from any previous handoff/);
+  assert.match(String(user.content), /None recorded\./);
 });

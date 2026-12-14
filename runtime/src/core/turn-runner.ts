@@ -1121,7 +1121,7 @@ export class TurnRunner {
     });
     const record = await this.compactionService.compactAsync(
       session,
-      compactionContext.messages,
+      compactionContext.internal_messages,
       this.chatClient,
       {
         reason,
@@ -1282,6 +1282,7 @@ export class TurnRunner {
       const snapshot = buildContextSnapshot(messages, context.stats, turnId, {
         toolSchemas,
         estimator: this.contextManager.estimator,
+        outboundMessages: context.messages,
       });
       await session.updateContextBreakdown(snapshot);
     } catch {}

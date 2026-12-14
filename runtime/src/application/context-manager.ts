@@ -3,17 +3,21 @@ import path from "node:path";
 import type { CancellationToken } from "../domain/cancellation.js";
 import { CancelledError, PersistenceError, ProviderError } from "../domain/errors.js";
 import {
+  COMPACT_BOUNDARY_KIND,
   COMPACT_CONTINUATION_USER_CONTENT,
   COMPACT_HANDOFF_REASONING_CONTENT,
   TERMINAL_STATES,
   extractToolCallIds,
   isCompactBoundaryMessage,
+  validateCompactHandoffBoundary,
   type ChatClient,
   type ModelCompletion,
 } from "../domain/models.js";
 import { imageBudgetExceeded } from "../infrastructure/images.js";
 import {
   CONTEXT_RECORD_KINDS,
+  MISSING_TOOL_RESULT_CONTENT,
+  projectMessages,
   type JsonlSessionStore,
 } from "../infrastructure/persistence/session-store.js";
 import type { TaskJournal } from "../infrastructure/persistence/task-journal.js";
@@ -274,6 +278,93 @@ function stripInternalMessageFields(message: Record<string, unknown>): Record<st
   return out;
 }
 
+/** Distinguish real user turns from synthetic user-role machine injections
+ * (`<runtime_notification>`, `plan_guard`, `skill_snapshot`, `team_delivery`,
+ * `goal_checkpoint`, and compact continuation messages) across both raw
+ * (`meta`) and projected (`_rind_meta` / stripped) message views. */
+export function isRealUserMessage(message: Record<string, unknown> | null | undefined): boolean {
+  if (!message || typeof message !== "object" || message.role !== "user") return false;
+  const meta = (message._rind_meta || message.meta) as Record<string, unknown> | undefined;
+  const kind =
+    meta && typeof meta === "object" && !Array.isArray(meta)
+      ? String(meta.kind || "")
+      : "";
+  if (kind && CONTEXT_RECORD_KINDS.has(kind)) return false;
+  const content = typeof message.content === "string" ? message.content : "";
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return Array.isArray(message.attachments) && message.attachments.length > 0;
+  }
+  if (content === COMPACT_CONTINUATION_USER_CONTENT || trimmed === COMPACT_CONTINUATION_USER_CONTENT) {
+    return false;
+  }
+  if (
+    trimmed.startsWith("<runtime_notification") ||
+    trimmed.startsWith('{"runtime_notification":') ||
+    trimmed.startsWith("<skill_content") ||
+    trimmed.startsWith("<user_intent_anchor") ||
+    trimmed.startsWith("Delegated work settled:")
+  ) {
+    return false;
+  }
+  if (trimmed.startsWith("Continue the active goal below.") && trimmed.includes("<goal_objective>")) {
+    return false;
+  }
+  return true;
+}
+
+/** UTF-16 surrogate-safe prefix slice so previews never end on a lone high surrogate. */
+function safeUtf16Prefix(text: string, maxUnits: number): string {
+  const limit = Math.max(0, Math.trunc(maxUnits));
+  if (limit === 0 || text.length === 0) return "";
+  if (text.length <= limit) return text;
+  let end = limit;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    const nextCode = end < text.length ? text.charCodeAt(end) : 0;
+    if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+function parseToolErrorMeta(
+  message: Record<string, unknown>,
+  content: string,
+): { isError: boolean; errorType: string | null } {
+  if (message.is_error === true) {
+    return { isError: true, errorType: null };
+  }
+  const trimmed = content.trimStart();
+  if (trimmed.startsWith("{") && trimmed.includes('"ok"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).ok === false
+      ) {
+        const errType = (parsed as Record<string, unknown>).error_type;
+        return {
+          isError: true,
+          errorType: typeof errType === "string" && errType ? errType : null,
+        };
+      }
+    } catch {
+      // Non-JSON tool output
+    }
+  }
+  return { isError: false, errorType: null };
+}
+
+function finiteInt(value: unknown, fallback: number, min: number, max?: number): number {
+  const raw = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+  const clamped = Math.max(min, raw);
+  return max !== undefined ? Math.min(max, clamped) : clamped;
+}
+
 export class ContextEstimator {
   private readonly _budget: ContextBudget;
 
@@ -409,16 +500,18 @@ export class CompactionHandoffBuilder {
     if (lines.length === 2) {
       lines.push("No prior conversational messages were available in the compacted range.");
     }
-    lines.push("", ...CompactionHandoffBuilder.activeTruthLines(messages, toolRecords ?? []));
+    lines.push("", ...CompactionHandoffBuilder.activeTruthLines(messages, toolRecords ?? [], previousHandoff));
     return lines.join("\n");
   }
 
-  /** Deterministic `## Active Truth & Superseded Artifacts` extract: latest
-   * mutating call per file path becomes ACTIVE; paths fully overwritten by
-   * write_file list their older versions under SUPERSEDED / DO NOT USE. */
+  /** Deterministic `## Active Truth & Superseded Artifacts` extract: carries
+   * forward still-valid entries from any prior handoff, skips failed tool
+   * calls, scans both projected `tool_calls` and raw `meta.tool_calls` with
+   * normalized paths, and merges latest mutations per file path. */
   static activeTruthLines(
     messages: readonly Record<string, unknown>[],
     toolRecords: readonly Record<string, unknown>[],
+    previousHandoff = "",
   ): string[] {
     const records = new Map<string, Record<string, unknown>>();
     for (const record of toolRecords) {
@@ -426,64 +519,239 @@ export class CompactionHandoffBuilder {
         records.set(String(record.id), record);
       }
     }
+    const prior = CompactionHandoffBuilder.extractPreviousActiveTruth(previousHandoff);
     const mutations: Array<{ path: string; name: string }> = [];
     for (const message of messages) {
       if (message.role !== "assistant") continue;
-      const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      const projectedCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
       const meta = (message.meta || message._rind_meta) as Record<string, unknown> | undefined;
-      const metaCalls = Array.isArray(meta?.tool_calls) ? meta!.tool_calls : [];
-      for (const call of calls) {
-        const id = String((call as Record<string, unknown>)?.id || "");
-        const name = String(
-          ((call as Record<string, unknown>)?.function as Record<string, unknown> | undefined)?.name || "",
-        );
-        if (!id || (name !== "write_file" && name !== "edit_file")) continue;
-        let raw: unknown =
-          ((call as Record<string, unknown>)?.function as Record<string, unknown> | undefined)?.arguments;
-        if (!raw) {
+      const metaCalls = Array.isArray(meta?.tool_calls) ? (meta!.tool_calls as unknown[]) : [];
+      const seenCallIds = new Set<string>();
+      const combinedCalls: Array<{ id: string; name: string; rawArgs: unknown; argsObj: unknown }> = [];
+
+      for (const call of projectedCalls) {
+        if (!call || typeof call !== "object") continue;
+        const rec = call as Record<string, unknown>;
+        const id = String(rec.id ?? rec.call_id ?? "");
+        const fn = rec.function as Record<string, unknown> | undefined;
+        const name = String(fn?.name ?? rec.name ?? "");
+        if (!id) continue;
+        seenCallIds.add(id);
+        combinedCalls.push({
+          id,
+          name,
+          rawArgs: fn?.arguments ?? rec.raw_args ?? null,
+          argsObj: rec.args ?? null,
+        });
+      }
+      for (const call of metaCalls) {
+        if (!call || typeof call !== "object") continue;
+        const rec = call as Record<string, unknown>;
+        const id = String(rec.id ?? rec.call_id ?? "");
+        const fn = rec.function as Record<string, unknown> | undefined;
+        const name = String(rec.name ?? fn?.name ?? "");
+        if (!id || seenCallIds.has(id)) continue;
+        seenCallIds.add(id);
+        combinedCalls.push({
+          id,
+          name,
+          rawArgs: rec.raw_args ?? fn?.arguments ?? null,
+          argsObj: rec.args ?? null,
+        });
+      }
+
+      for (const call of combinedCalls) {
+        const toolRecord = records.get(call.id);
+        if (CompactionHandoffBuilder.isFailedToolRecord(toolRecord)) continue;
+        const name = call.name || String(toolRecord?.name || "");
+        if (name !== "write_file" && name !== "edit_file") continue;
+        let rawPath =
+          CompactionHandoffBuilder.pathFromRawArgs(call.rawArgs) ||
+          CompactionHandoffBuilder.pathFromArgsObj(call.argsObj);
+        if (!rawPath) {
           for (const mc of metaCalls) {
-            if (mc && typeof mc === "object" && String((mc as Record<string, unknown>).id || "") === id) {
-              raw = (mc as Record<string, unknown>).raw_args ?? null;
-              break;
+            if (mc && typeof mc === "object" && String((mc as Record<string, unknown>).id ?? "") === call.id) {
+              rawPath =
+                CompactionHandoffBuilder.pathFromRawArgs((mc as Record<string, unknown>).raw_args) ||
+                CompactionHandoffBuilder.pathFromArgsObj((mc as Record<string, unknown>).args);
+              if (rawPath) break;
             }
           }
         }
-        if (!raw) raw = records.get(id)?.raw_args ?? null;
-        mutations.push({ path: CompactionHandoffBuilder.pathFromRawArgs(raw), name });
+        if (!rawPath && toolRecord) {
+          rawPath =
+            CompactionHandoffBuilder.pathFromRawArgs(toolRecord.raw_args) ||
+            CompactionHandoffBuilder.pathFromArgsObj(toolRecord.args);
+        }
+        const normalizedPath = CompactionHandoffBuilder.normalizeArtifactPath(rawPath);
+        if (normalizedPath) {
+          mutations.push({ path: normalizedPath, name });
+        }
       }
     }
-    const latest = new Map<string, string>();
-    const overwritten = new Set<string>();
+
+    const latest = new Map<string, string>(prior.latest);
+    const overwritten = new Set<string>(prior.overwritten);
     for (const mutation of mutations) {
-      if (!mutation.path) continue;
       if (mutation.name === "write_file") overwritten.add(mutation.path);
       latest.set(mutation.path, mutation.name);
     }
+
     const lines = ["## Active Truth & Superseded Artifacts"];
-    if (latest.size === 0) {
+    if (
+      latest.size === 0 &&
+      prior.freeformActive.length === 0 &&
+      overwritten.size === 0 &&
+      prior.freeformSuperseded.length === 0
+    ) {
       lines.push(
         "ACTIVE: No authoritative file mutations were recorded in the compacted range; rely on the user requests and tool records above.",
         "SUPERSEDED / DO NOT USE: None recorded.",
       );
       return lines;
     }
+
+    const activeEntries = [
+      ...[...latest.entries()].map(([filePath, name]) => `- ${filePath} (latest mutation: ${name})`),
+      ...prior.freeformActive.map(entry => `- ${entry}`),
+    ];
+    const supersededEntries = [
+      ...[...overwritten].map(filePath => `- versions of ${filePath} written before the latest write_file`),
+      ...prior.freeformSuperseded.map(entry => `- ${entry}`),
+    ];
+
     lines.push(
       "ACTIVE: files currently authoritative on disk; re-read these instead of trusting summarized numbers:",
-      ...[...latest.entries()].map(([filePath, name]) => `- ${filePath} (latest mutation: ${name})`),
+      ...(activeEntries.length > 0 ? activeEntries : ["- None recorded."]),
       "SUPERSEDED / DO NOT USE: replaced content that must not be cited again:",
-      ...[...overwritten].map(filePath => `- versions of ${filePath} written before the latest write_file`),
+      ...(supersededEntries.length > 0 ? supersededEntries : ["- None recorded."]),
     );
     return lines;
+  }
+
+  private static extractPreviousActiveTruth(previousHandoff: string): {
+    latest: Map<string, string>;
+    overwritten: Set<string>;
+    freeformActive: string[];
+    freeformSuperseded: string[];
+  } {
+    const latest = new Map<string, string>();
+    const overwritten = new Set<string>();
+    const freeformActive: string[] = [];
+    const freeformSuperseded: string[] = [];
+    if (!previousHandoff) {
+      return { latest, overwritten, freeformActive, freeformSuperseded };
+    }
+    const headingRe = /(?:^|\n)##\s*Active Truth\s*&\s*Superseded Artifacts[^\n]*\n/gi;
+    const matches = Array.from(previousHandoff.matchAll(headingRe));
+    if (matches.length === 0) {
+      return { latest, overwritten, freeformActive, freeformSuperseded };
+    }
+    const lastMatch = matches[matches.length - 1]!;
+    const bodyStart = (lastMatch.index ?? 0) + lastMatch[0].length;
+    const rest = previousHandoff.slice(bodyStart);
+    const stopMatch = rest.match(
+      /\n(?:##\s|Plan state at compact boundary:|Image snapshots\b|Managed task references\b|Images were not re-examined\b)/i,
+    );
+    const block = stopMatch && stopMatch.index !== undefined ? rest.slice(0, stopMatch.index) : rest;
+
+    let section: "none" | "active" | "superseded" = "none";
+    const seenFreeActive = new Set<string>();
+    const seenFreeSuperseded = new Set<string>();
+    const pathRe = /^(.+?)(?:\s*\(latest mutation:\s*(write_file|edit_file)\))?\s*$/;
+    for (const rawLine of block.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || line === "[excerpt_truncated]") continue;
+      const headingProbe = line.replace(/^[#*\-\s]+/, "");
+      if (/^SUPERSEDED(?:\s*\/\s*DO NOT USE)?\b/i.test(headingProbe)) {
+        section = "superseded";
+        continue;
+      }
+      if (/^ACTIVE\b/i.test(headingProbe)) {
+        section = "active";
+        continue;
+      }
+      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+      if (!bulletMatch) continue;
+      const item = bulletMatch[1]!.trim();
+      if (!item || /^none(?:\s+recorded)?\.?$/i.test(item)) continue;
+      if (section === "active") {
+        const det = item.match(pathRe);
+        if (det && det[2]) {
+          const norm = CompactionHandoffBuilder.normalizeArtifactPath(det[1]!);
+          if (norm) latest.set(norm, det[2]!);
+        } else if (!seenFreeActive.has(item) && freeformActive.length < 30) {
+          seenFreeActive.add(item);
+          freeformActive.push(item);
+        }
+      } else if (section === "superseded") {
+        const det = item.match(/^versions of\s+(.+?)\s+written before the latest write_file\s*$/);
+        if (det) {
+          const norm = CompactionHandoffBuilder.normalizeArtifactPath(det[1]!);
+          if (norm) overwritten.add(norm);
+        } else if (!seenFreeSuperseded.has(item) && freeformSuperseded.length < 30) {
+          seenFreeSuperseded.add(item);
+          freeformSuperseded.push(item);
+        }
+      }
+    }
+    // A truncated prior excerpt can leave a bare path that is already tracked
+    // as a deterministic entry; keep it out of the freeform list.
+    const isKnownPath = (entry: string): boolean => {
+      const norm = CompactionHandoffBuilder.normalizeArtifactPath(entry);
+      return Boolean(norm && (latest.has(norm) || overwritten.has(norm)));
+    };
+    return {
+      latest,
+      overwritten,
+      freeformActive: freeformActive.filter(entry => !isKnownPath(entry)),
+      freeformSuperseded: freeformSuperseded.filter(entry => !isKnownPath(entry)),
+    };
+  }
+
+  private static isFailedToolRecord(record: Record<string, unknown> | undefined): boolean {
+    if (!record) return false;
+    if (record.ok === false) return true;
+    if (record.ok === true) return false;
+    const result = record.result;
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      if ((result as Record<string, unknown>).ok === false) return true;
+    }
+    const modelContent = record.model_content;
+    if (typeof modelContent === "string" && modelContent.trimStart().startsWith("{") && modelContent.includes('"ok"')) {
+      try {
+        const parsed = JSON.parse(modelContent);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as Record<string, unknown>).ok === false) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  private static normalizeArtifactPath(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return "";
+    const posix = trimmed.replace(/\\/g, "/");
+    const normalized = path.posix.normalize(posix);
+    return normalized === "." ? "" : normalized;
+  }
+
+  private static pathFromArgsObj(args: unknown): string {
+    if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+    const rec = args as Record<string, unknown>;
+    for (const key of ["path", "file_path", "target_path"]) {
+      const value = rec[key];
+      if (typeof value === "string" && value.trim()) return value;
+    }
+    return "";
   }
 
   private static pathFromRawArgs(raw: unknown): string {
     if (typeof raw !== "string" || !raw) return "";
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
-      for (const key of ["path", "file_path", "target_path"]) {
-        const value = parsed[key];
-        if (typeof value === "string" && value) return value;
-      }
+      return CompactionHandoffBuilder.pathFromArgsObj(parsed);
     } catch {}
     return "";
   }
@@ -572,23 +840,8 @@ export class CompactionHandoffBuilder {
   static realUserContents(messages: readonly Record<string, unknown>[]): string[] {
     const texts: string[] = [];
     for (const message of messages) {
-      if (message.role !== "user") continue;
-      const meta = (message._rind_meta || message.meta) as Record<string, unknown> | undefined;
-      const kind =
-        meta && typeof meta === "object" && !Array.isArray(meta)
-          ? String(meta.kind || "")
-          : "";
-      if (kind && CONTEXT_RECORD_KINDS.has(kind)) continue;
-      if (typeof message.content !== "string") continue;
-      const trimmed = message.content.trim();
-      if (!trimmed) continue;
-      if (message.content === COMPACT_CONTINUATION_USER_CONTENT) continue;
-      if (
-        trimmed.startsWith("<runtime_notification") ||
-        trimmed.startsWith('{"runtime_notification":')
-      ) {
-        continue;
-      }
+      if (!isRealUserMessage(message)) continue;
+      if (typeof message.content !== "string" || !message.content.trim()) continue;
       texts.push(message.content);
     }
     return texts;
@@ -597,7 +850,11 @@ export class CompactionHandoffBuilder {
   private static lastContent(messages: readonly Record<string, unknown>[], role: string): string {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i]!;
-      if (msg.role !== role || (role === "assistant" && msg.tool_calls)) continue;
+      const meta = msg.meta as Record<string, unknown> | undefined;
+      const hasToolCalls =
+        (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) ||
+        (Array.isArray(meta?.tool_calls) && (meta!.tool_calls as unknown[]).length > 0);
+      if (msg.role !== role || (role === "assistant" && hasToolCalls)) continue;
       const content = msg.content;
       if (typeof content === "string" && content.trim()) {
         return content;
@@ -672,6 +929,8 @@ export class CompactionService {
     const stats = contextStats ?? {};
     const window = positiveInt(stats.context_window_tokens, DEFAULT_CONTEXT_WINDOW_TOKENS);
 
+    const systemRow = rawMessages.find(m => m && m.role === "system" && typeof m.content === "string");
+    const systemPrompt = typeof systemRow?.content === "string" ? systemRow.content : "";
     let record = this.buildCompaction(rawMessages, {
       toolRecords,
       previousCompaction: previous,
@@ -679,8 +938,8 @@ export class CompactionService {
       reason,
       phase,
       diagnostics,
-      handoffMessages: contextMessages,
       strategy: "deterministic_fallback",
+      systemPrompt,
       // Only auto compaction keeps the recent-turn tail window; manual /compact
       // and overflow recovery must full-fold to guarantee headroom.
       keepRecentTokens: reason === "auto" ? this.tailWindowTokens(window) : 0,
@@ -688,25 +947,18 @@ export class CompactionService {
 
     const corpus = this.buildCompressionCorpus(contextMessages);
     let cut = (record.source as { message_end_index_exclusive: number }).message_end_index_exclusive;
-    const retained = rawMessages.slice(cut);
-    const retainedIds = new Set(retained.map(m => m.id).filter(Boolean));
-    const retainedCalls = new Set<string>();
-    for (const msg of retained) {
-      for (const cid of this.toolCallIds(msg)) retainedCalls.add(cid);
-    }
-    let recentStart = corpus.findIndex(
-      m => (m.id && retainedIds.has(m.id)) || (m.tool_call_id && retainedCalls.has(String(m.tool_call_id))),
-    );
-    if (recentStart === -1) recentStart = corpus.length;
+    let recentStart = this.matchRecentStartFromTail(corpus, rawMessages, cut);
     for (const msg of corpus) {
       delete msg.id;
     }
 
     if (
-      recentStart < corpus.length &&
-      (imageBudgetExceeded(corpus.slice(recentStart)) ||
-        this._estimator.estimateMessages(corpus.slice(recentStart)).estimated_input_tokens >=
-          Math.max(1, Math.floor(window / 2)))
+      (cut < rawMessages.length &&
+        !this.isValidCompactionBoundary(rawMessages, toolRecords, record, systemPrompt)) ||
+      (recentStart < corpus.length &&
+        (imageBudgetExceeded(corpus.slice(recentStart)) ||
+          this._estimator.estimateMessages(corpus.slice(recentStart)).estimated_input_tokens >=
+            Math.max(1, Math.floor(window / 2))))
     ) {
       record = this.buildCompaction(rawMessages, {
         toolRecords,
@@ -715,8 +967,8 @@ export class CompactionService {
         reason,
         phase,
         diagnostics,
-        handoffMessages: contextMessages,
         strategy: "deterministic_fallback",
+        systemPrompt,
         keepRecentTokens: 0,
       });
       cut = (record.source as { message_end_index_exclusive: number }).message_end_index_exclusive;
@@ -827,6 +1079,12 @@ export class CompactionService {
     if (cancellationToken?.isCancelled) {
       throw new CancelledError(cancellationToken.reason);
     }
+    if (!this.isValidCompactionBoundary(rawMessages, toolRecords, record, systemPrompt)) {
+      throw new PersistenceError(
+        "Refused to persist compaction boundary: resulting continuation boundary is invalid.",
+        { code: "invalid_compaction_boundary" },
+      );
+    }
     try {
       return await session.persistCompaction(record);
     } catch (exc) {
@@ -850,60 +1108,231 @@ export class CompactionService {
       handoffMessages?: Record<string, unknown>[] | null;
       strategy?: string;
       keepRecentTokens?: number;
+      systemPrompt?: string;
     },
   ): Record<string, unknown> {
     const handoffBuilder = new CompactionHandoffBuilder(this.maxExcerptChars);
     const created = options?.createdAt || new Date().toISOString();
     const boundaryIndex = handoffBuilder.latestBoundaryIndex(messages);
-    const sourceStart = boundaryIndex >= 0 ? boundaryIndex + 1 : 0;
+    const sourceStart = this.resolveSourceStart(messages, boundaryIndex, options?.previousCompaction);
     const toolRecords = options?.toolRecords ?? [];
-    const sourceEnd = this.retentionCut(
+    let sourceEnd = this.retentionCut(
       messages,
       sourceStart,
       toolRecords,
       options?.keepRecentTokens ?? 0,
     );
-    const sourceMessages = messages
-      .slice(sourceStart, sourceEnd)
-      .filter(m => !isCompactBoundaryMessage(m))
-      .map(m => ({ ...m }));
-    const corpusSource = options?.handoffMessages ?? sourceMessages;
-    const corpusMessages = this.buildCompressionCorpus(corpusSource);
     const previousHandoff = CompactionHandoffBuilder.previousHandoff(options?.previousCompaction);
-    const toolIds = handoffBuilder.collectToolCallIds(corpusMessages);
-    const toolLines = handoffBuilder.renderToolLines(toolIds, toolRecords);
-    const realUsers = CompactionHandoffBuilder.realUserContents(sourceMessages);
-    const handoff = handoffBuilder.render(previousHandoff, corpusMessages, toolLines, realUsers, toolRecords);
+    const id = randomUUID().replace(/-/g, "");
 
-    const source = {
-      message_start_index: sourceStart,
-      message_end_index_exclusive: sourceEnd,
-      tool_call_ids: toolIds,
-      history_digest: handoffBuilder.digest(corpusMessages, options?.previousCompaction),
+    const buildRecordForEnd = (endIndex: number): Record<string, unknown> => {
+      const sourceMessages = messages
+        .slice(sourceStart, endIndex)
+        .filter(m => !isCompactBoundaryMessage(m))
+        .map(m => ({ ...m }));
+      // Never leak retained tail messages into fallback handoff, toolIds, or
+      // history_digest when a tail window is preserved (`endIndex < messages.length`).
+      const corpusSource =
+        endIndex < messages.length ? sourceMessages : (options?.handoffMessages ?? sourceMessages);
+      const corpusMessages = this.buildCompressionCorpus(corpusSource);
+      const toolIds = handoffBuilder.collectToolCallIds(corpusMessages);
+      const toolLines = handoffBuilder.renderToolLines(toolIds, toolRecords);
+      const realUsers = CompactionHandoffBuilder.realUserContents(sourceMessages);
+      const handoff = handoffBuilder.render(
+        previousHandoff,
+        corpusMessages,
+        toolLines,
+        realUsers,
+        toolRecords,
+      );
+      const source = {
+        message_start_index: sourceStart,
+        message_end_index_exclusive: endIndex,
+        tool_call_ids: toolIds,
+        history_digest: handoffBuilder.digest(corpusMessages, options?.previousCompaction),
+      };
+      const record: Record<string, unknown> = {
+        id,
+        created_at: created,
+        strategy: options?.strategy ?? "manual_deterministic",
+        reason: options?.reason ?? "manual",
+        phase: options?.phase ?? "manual",
+        policy_version: this.policyVersion,
+        source,
+        continuation_user_message: {
+          role: "user",
+          content: COMPACT_CONTINUATION_USER_CONTENT,
+        },
+        handoff_message: {
+          role: "assistant",
+          content: handoff,
+        },
+        usage: {},
+      };
+      if (options?.diagnostics) {
+        record.diagnostics = { ...options.diagnostics };
+      }
+      return record;
     };
 
-    const record: Record<string, unknown> = {
-      id: randomUUID().replace(/-/g, ""),
-      created_at: created,
-      strategy: options?.strategy ?? "manual_deterministic",
-      reason: options?.reason ?? "manual",
-      phase: options?.phase ?? "manual",
-      policy_version: this.policyVersion,
-      source,
-      continuation_user_message: {
-        role: "user",
-        content: COMPACT_CONTINUATION_USER_CONTENT,
-      },
-      handoff_message: {
-        role: "assistant",
-        content: handoff,
-      },
-      usage: {},
-    };
-    if (options?.diagnostics) {
-      record.diagnostics = { ...options.diagnostics };
+    let record = buildRecordForEnd(sourceEnd);
+    if (
+      sourceEnd < messages.length &&
+      !this.isValidCompactionBoundary(messages, toolRecords, record, options?.systemPrompt ?? "")
+    ) {
+      sourceEnd = messages.length;
+      record = buildRecordForEnd(sourceEnd);
     }
     return record;
+  }
+
+  private resolveSourceStart(
+    messages: readonly Record<string, unknown>[],
+    boundaryIndex: number,
+    previousCompaction?: Record<string, unknown> | null,
+  ): number {
+    if (boundaryIndex < 0) return 0;
+    const defaultStart = boundaryIndex + 1;
+    if (!previousCompaction || typeof previousCompaction !== "object") {
+      return defaultStart;
+    }
+    const boundaryMeta = messages[boundaryIndex]?.meta as Record<string, unknown> | undefined;
+    const boundaryCompactId =
+      boundaryMeta && typeof boundaryMeta === "object" ? String(boundaryMeta.compact_id || "") : "";
+    const prevId = String(previousCompaction.id || "");
+    if (boundaryCompactId && prevId && boundaryCompactId !== prevId) {
+      return defaultStart;
+    }
+    const prevSource = previousCompaction.source as Record<string, unknown> | undefined;
+    const prevEnd =
+      prevSource && typeof prevSource === "object" && !Array.isArray(prevSource)
+        ? prevSource.message_end_index_exclusive
+        : undefined;
+    if (
+      typeof prevEnd === "number" &&
+      Number.isInteger(prevEnd) &&
+      prevEnd >= 0 &&
+      prevEnd < boundaryIndex
+    ) {
+      // Previous compaction retained a tail window [prevEnd, boundaryIndex);
+      // start from prevEnd so those retained turns are included in sizing and
+      // never dropped in subsequent compactions.
+      return prevEnd;
+    }
+    return defaultStart;
+  }
+
+  private matchRecentStartFromTail(
+    corpus: readonly Record<string, unknown>[],
+    rawMessages: readonly Record<string, unknown>[],
+    cut: number,
+  ): number {
+    if (cut >= rawMessages.length || corpus.length === 0) {
+      return corpus.length;
+    }
+    const retained = rawMessages
+      .slice(cut)
+      .filter(m => !isCompactBoundaryMessage(m) && m.role !== "system");
+    if (retained.length === 0) {
+      return corpus.length;
+    }
+    const retainedIds = new Set(retained.map(m => (m.id ? String(m.id) : "")).filter(Boolean));
+    const retainedCalls = new Set<string>();
+    for (const msg of retained) {
+      for (const cid of this.toolCallIds(msg)) retainedCalls.add(cid);
+      if (msg.role === "tool" && msg.tool_call_id) {
+        retainedCalls.add(String(msg.tool_call_id));
+      }
+    }
+    const matchesRetained = (m: Record<string, unknown>): boolean => {
+      const mid = m.id ? String(m.id) : "";
+      if (mid && retainedIds.has(mid)) return true;
+      if (
+        m.role === "tool" &&
+        m.tool_call_id &&
+        retainedCalls.has(String(m.tool_call_id)) &&
+        (!mid || mid === String(m.tool_call_id))
+      ) {
+        return true;
+      }
+      return false;
+    };
+    let recentStart = corpus.length;
+    for (let i = corpus.length - 1; i >= 0; i -= 1) {
+      if (matchesRetained(corpus[i]!)) {
+        recentStart = i;
+      } else {
+        break;
+      }
+    }
+    return recentStart;
+  }
+
+  private isValidCompactionBoundary(
+    rawMessages: readonly Record<string, unknown>[],
+    toolRecords: readonly Record<string, unknown>[],
+    record: Record<string, unknown>,
+    systemPrompt = "",
+  ): boolean {
+    const candidateId = String(record.id || "candidate");
+    const candidateCompaction: Record<string, unknown> = { ...record, id: candidateId };
+    const normalizedMessages = rawMessages.map(msg => {
+      if (
+        msg &&
+        typeof msg === "object" &&
+        msg.role === "assistant" &&
+        Array.isArray(msg.tool_calls) &&
+        msg.tool_calls.length > 0 &&
+        !(
+          msg.meta &&
+          typeof msg.meta === "object" &&
+          Array.isArray((msg.meta as Record<string, unknown>).tool_calls)
+        )
+      ) {
+        const metaCalls = (msg.tool_calls as Array<Record<string, unknown>>).map(call => {
+          const fn = call?.function as Record<string, unknown> | undefined;
+          return {
+            id: String(call?.id ?? ""),
+            name: String(fn?.name ?? call?.name ?? ""),
+            raw_args: typeof fn?.arguments === "string" ? fn.arguments : "{}",
+          };
+        });
+        return {
+          ...msg,
+          meta: {
+            ...(msg.meta && typeof msg.meta === "object" ? (msg.meta as Record<string, unknown>) : {}),
+            tool_calls: metaCalls,
+          },
+        };
+      }
+      return msg;
+    });
+    const syntheticBoundary: Record<string, unknown> = {
+      role: "assistant",
+      content: "",
+      meta: { kind: COMPACT_BOUNDARY_KIND, compact_id: candidateId },
+    };
+    const withBoundary = [...normalizedMessages, syntheticBoundary];
+    try {
+      const internalProjected = projectMessages(
+        withBoundary,
+        toolRecords,
+        [candidateCompaction],
+        systemPrompt,
+        { includeInternal: true, compacted: true },
+      );
+      if (!validateCompactHandoffBoundary(internalProjected).ok) return false;
+      const visibleProjected = projectMessages(
+        withBoundary,
+        toolRecords,
+        [candidateCompaction],
+        systemPrompt,
+        { includeInternal: false, compacted: true },
+      );
+      return validateCompactHandoffBoundary(visibleProjected).ok;
+    } catch {
+      return false;
+    }
   }
 
   buildCompressionCorpus(contextMessages: readonly Record<string, unknown>[]): Record<string, unknown>[] {
@@ -928,62 +1357,100 @@ export class CompactionService {
     if (turns.length === 0 || keepRecentTokens <= 0) {
       return messages.length;
     }
-    const toolSizes = new Map<string, string>();
-    const toolImages = new Map<string, unknown>();
+    const toolMap = new Map<string, Record<string, unknown>>();
     for (const rec of toolRecords) {
       if (rec && typeof rec === "object" && rec.id) {
-        const modelContent = rec.model_content;
-        if (typeof modelContent === "string") {
-          toolSizes.set(String(rec.id), modelContent);
-        }
-        toolImages.set(String(rec.id), rec.attachments ?? []);
+        toolMap.set(String(rec.id), rec);
       }
     }
 
-    // messages.jsonl persists role:"tool" rows with an empty content; the real
-    // output lives in the tool record's model_content, so sizing must splice it
-    // back in (on copied rows) before estimating, or oversized turns collapse
-    // into ~zero-token estimates and never trigger the full-fold fallback.
-    const turnTokens = (start: number, end: number): number =>
-      this._estimator.estimateMessages(
-        messages.slice(start, end).map(m => {
-          if (m.role !== "tool") return m;
-          const persisted = toolSizes.get(String(m.tool_call_id || ""));
-          return persisted === undefined ? m : { ...m, content: persisted };
-        }),
-      ).estimated_input_tokens;
-    const turnImages = (start: number, end: number): Record<string, unknown>[] =>
-      messages.slice(start, end).map(m => ({
-        attachments:
-          (m.tool_call_id ? toolImages.get(String(m.tool_call_id)) : undefined) ??
-          m.attachments ??
-          [],
-      }));
+    // Hydrate copied rows from toolRecords (model_content + attachments) AND
+    // synthesize any missingToolMessages (tool_calls without a role:"tool" row
+    // yet in messages.jsonl) so tail-window token and image-budget sizing match
+    // the real post-compaction projection without mutating raw messages.
+    const hydrateTurn = (start: number, end: number): Record<string, unknown>[] => {
+      const slice = messages.slice(start, end);
+      const presentToolRows = new Set<string>();
+      for (const m of slice) {
+        if (m.role === "tool" && m.tool_call_id) {
+          presentToolRows.add(String(m.tool_call_id));
+        }
+      }
+      const hydrated: Record<string, unknown>[] = [];
+      const emittedCallIds = new Set<string>();
+      for (const m of slice) {
+        if (!m || typeof m !== "object" || isCompactBoundaryMessage(m)) continue;
+        if (m.role === "tool") {
+          const cid = String(m.tool_call_id || "");
+          if (cid && emittedCallIds.has(cid)) continue;
+          const rec = cid ? toolMap.get(cid) : undefined;
+          const copy: Record<string, unknown> = { ...m };
+          if (rec && typeof rec.model_content === "string") {
+            copy.content = rec.model_content;
+          }
+          if (rec && Array.isArray(rec.attachments) && rec.attachments.length > 0) {
+            copy.attachments = rec.attachments;
+          }
+          hydrated.push(copy);
+          if (cid) emittedCallIds.add(cid);
+          continue;
+        }
+        hydrated.push({ ...m });
+        if (m.role === "assistant") {
+          for (const cid of this.toolCallIds(m)) {
+            if (!cid || emittedCallIds.has(cid) || presentToolRows.has(cid)) continue;
+            const rec = toolMap.get(cid);
+            if (rec) {
+              const synthetic: Record<string, unknown> = {
+                role: "tool",
+                tool_call_id: cid,
+                content: typeof rec.model_content === "string" ? rec.model_content : "",
+              };
+              if (Array.isArray(rec.attachments) && rec.attachments.length > 0) {
+                synthetic.attachments = rec.attachments;
+              }
+              hydrated.push(synthetic);
+            } else {
+              hydrated.push({
+                role: "tool",
+                tool_call_id: cid,
+                content: MISSING_TOOL_RESULT_CONTENT,
+              });
+            }
+            emittedCallIds.add(cid);
+          }
+        }
+      }
+      return hydrated;
+    };
 
     let [retainedStart, retainedEnd] = turns[turns.length - 1]!;
-    const lastTurnTokens = turnTokens(retainedStart, retainedEnd);
-    if (lastTurnTokens > keepRecentTokens) {
+    const lastHydrated = hydrateTurn(retainedStart, retainedEnd);
+    const lastTurnTokens = this._estimator.estimateMessages(lastHydrated).estimated_input_tokens;
+    if (lastTurnTokens > keepRecentTokens || imageBudgetExceeded(lastHydrated)) {
       return messages.length;
     }
     let retainedSize = lastTurnTokens;
-    let retainedImgs = turnImages(retainedStart, retainedEnd);
+    let retainedHydrated = lastHydrated;
     for (let i = turns.length - 2; i >= 0 && turns.length - 1 - i < 2; i -= 1) {
       const [tStart, tEnd] = turns[i]!;
-      const tSize = turnTokens(tStart, tEnd);
-      const imgs = [...turnImages(tStart, tEnd), ...retainedImgs];
-      if (retainedSize + tSize > keepRecentTokens || imageBudgetExceeded(imgs)) {
+      const tHydrated = hydrateTurn(tStart, tEnd);
+      const tSize = this._estimator.estimateMessages(tHydrated).estimated_input_tokens;
+      const combined = [...tHydrated, ...retainedHydrated];
+      if (retainedSize + tSize > keepRecentTokens || imageBudgetExceeded(combined)) {
         break;
       }
       retainedStart = tStart;
       retainedSize += tSize;
-      retainedImgs = imgs;
+      retainedHydrated = combined;
     }
     return retainedStart <= turns[0]![0] ? messages.length : retainedStart;
   }
 
-  /** Tail-window units: complete `user -> assistant (+ tool loop)` turns. A
-   * turn starts at a user message and runs to the next user message, so an
-   * assistant(tool_calls) <-> tool(tool_call_id) pairing can never be split. */
+  /** Tail-window units: complete real `user -> assistant (+ tool loop /
+   * mid-turn synthetic notifications)` turns. Synthetic user-role messages
+   * never start a new turn boundary, so mid-turn notifications/skills stay
+   * attached to their real user turn and tool pairs are never split. */
   private retentionTurns(
     messages: Record<string, unknown>[],
     sourceStart: number,
@@ -992,12 +1459,12 @@ export class CompactionService {
     let index = sourceStart;
     while (index < messages.length) {
       const message = messages[index]!;
-      if (message.role !== "user") {
+      if (!isRealUserMessage(message)) {
         index += 1;
         continue;
       }
       let end = index + 1;
-      while (end < messages.length && messages[end]!.role !== "user") {
+      while (end < messages.length && !isRealUserMessage(messages[end]!)) {
         end += 1;
       }
       turns.push([index, end]);
@@ -1342,10 +1809,12 @@ export interface ToolOutputPruningOptions {
   softPercent?: number;
   /** Tool outputs shorter than this stay verbatim even in old turns (default 2000). */
   minChars?: number;
-  /** The most recent N user-turn boundaries keep every message verbatim (default 3). */
+  /** The most recent N real user-turn boundaries keep every message verbatim (default 3, minimum 1). */
   protectedTurns?: number;
   /** Preview characters kept from the head of a folded output (default 240). */
   previewChars?: number;
+  /** Multi-turn watermark quantization step so the pruned KV-cache prefix stays byte-identical between step boundaries (default 3). */
+  stepTurns?: number;
 }
 
 const DEFAULT_TOOL_OUTPUT_PRUNING: Required<ToolOutputPruningOptions> = {
@@ -1354,6 +1823,7 @@ const DEFAULT_TOOL_OUTPUT_PRUNING: Required<ToolOutputPruningOptions> = {
   minChars: 2000,
   protectedTurns: 3,
   previewChars: 240,
+  stepTurns: 3,
 };
 
 export class ContextManager {
@@ -1379,11 +1849,17 @@ export class ContextManager {
     this._estimator = options?.estimator ?? new ContextEstimator();
     this.hotMessageLimit = Math.max(1, Math.trunc(options?.hotMessageLimit ?? 6));
     this.skillCatalogCharLimit = Math.max(0, Math.trunc(options?.skillCatalogCharLimit ?? 8000));
-    this.toolOutputPruning = {
-      ...DEFAULT_TOOL_OUTPUT_PRUNING,
-      ...(options?.toolOutputPruning && typeof options.toolOutputPruning === "object"
+    const rawPrune =
+      options?.toolOutputPruning && typeof options.toolOutputPruning === "object"
         ? options.toolOutputPruning
-        : {}),
+        : {};
+    this.toolOutputPruning = {
+      enabled: rawPrune.enabled !== undefined ? Boolean(rawPrune.enabled) : DEFAULT_TOOL_OUTPUT_PRUNING.enabled,
+      softPercent: finiteInt(rawPrune.softPercent, DEFAULT_TOOL_OUTPUT_PRUNING.softPercent, 1, 100),
+      minChars: finiteInt(rawPrune.minChars, DEFAULT_TOOL_OUTPUT_PRUNING.minChars, 0),
+      protectedTurns: finiteInt(rawPrune.protectedTurns, DEFAULT_TOOL_OUTPUT_PRUNING.protectedTurns, 1),
+      previewChars: finiteInt(rawPrune.previewChars, DEFAULT_TOOL_OUTPUT_PRUNING.previewChars, 1),
+      stepTurns: finiteInt(rawPrune.stepTurns, DEFAULT_TOOL_OUTPUT_PRUNING.stepTurns, 1),
     };
     this.rindDocProvider = options?.rindDocProvider ?? null;
     this.goalPolicyProvider = options?.goalPolicyProvider ?? null;
@@ -1460,17 +1936,19 @@ export class ContextManager {
       const handoff = String(
         (compaction?.handoff_message as Record<string, unknown> | undefined)?.content ?? "",
       );
-      const match = handoff.match(
-        /(?:^|\n)#{0,2}\s*(?:User's original requests|用户原始请求)[^\n]*\n([\s\S]*?)(?=\n#{1,2}\s|\nLatest assistant message:|\nTool calls:|$)/i,
-      );
-      if (match && match[1]!.trim()) {
-        const cleaned = match[1]
+      const sectionRe =
+        /(?:^|\n)#{0,2}\s*(?:User's original requests|用户原始请求)[^\n]*\n([\s\S]*?)(?=\n#{1,2}\s|\n#{0,2}\s*(?:User's original requests|用户原始请求)|\nLatest assistant message:|\nTool calls:|\nPlan state at compact boundary:|\nImage snapshots\b|\nManaged task references\b|\nImages were not re-examined\b|$)/gi;
+      const matches = Array.from(handoff.matchAll(sectionRe));
+      for (let i = matches.length - 1; i >= 0; i -= 1) {
+        const body = matches[i]?.[1];
+        if (!body || !body.trim()) continue;
+        const cleaned = body
           .replace(/<\/?user_request>/g, "")
           .split("\n")
           .map(line => line.trim())
           .filter(Boolean)
           .join("\n");
-        if (!cleaned) return null;
+        if (!cleaned) continue;
         const clipped =
           cleaned.length > 400 ? cleaned.slice(0, 400).replace(/\n[^\n]*$/, "") : cleaned;
         return clipped
@@ -1511,29 +1989,55 @@ export class ContextManager {
    * estimate crosses a soft share of the window, oversized `role: "tool"`
    * outputs from turns older than the protected recent boundary are folded
    * into a structured placeholder in the outbound model request. Persisted
-   * messages, internal views, and tool_call_id pairing are never touched;
-   * folding is deterministic per (estimate, boundary) so the request prefix
-   * stays stable between user turns.
+   * messages, internal views, and tool_call_id pairing are never touched.
+   *
+   * The pruning watermark is quantized: `pruneBefore` only advances when the
+   * real-user turn count crosses a `stepTurns` boundary, so the folded prefix
+   * stays byte-identical across consecutive turns (KV-cache friendly) instead
+   * of shifting on every single turn. Synthetic user-role messages
+   * (`<runtime_notification>`, `plan_guard`, `skill_snapshot`, `team_delivery`,
+   * compact continuation) never count as turn boundaries.
    */
   pruneToolOutputsForRequest(
     messages: readonly Record<string, unknown>[],
     estimate: ContextEstimate,
     contextWindowTokens: number,
+    triggerTokens?: number | null,
   ): { messages: Record<string, unknown>[]; folded: number; charsSaved: number } | null {
     const cfg = this.toolOutputPruning;
     if (!cfg.enabled) return null;
-    const softThreshold = Math.max(
-      1,
-      Math.floor((Math.max(1, contextWindowTokens) * Math.min(100, Math.max(1, cfg.softPercent))) / 100),
-    );
-    if (estimate.estimated_input_tokens < softThreshold) return null;
+    if (!Number.isFinite(contextWindowTokens) || contextWindowTokens <= 0) return null;
+    const softPercent = finiteInt(cfg.softPercent, DEFAULT_TOOL_OUTPUT_PRUNING.softPercent, 1, 100);
+    const minChars = finiteInt(cfg.minChars, DEFAULT_TOOL_OUTPUT_PRUNING.minChars, 0);
+    const protectedCount = finiteInt(cfg.protectedTurns, DEFAULT_TOOL_OUTPUT_PRUNING.protectedTurns, 1);
+    const previewLimit = finiteInt(cfg.previewChars, DEFAULT_TOOL_OUTPUT_PRUNING.previewChars, 1);
+    const step = finiteInt(cfg.stepTurns, DEFAULT_TOOL_OUTPUT_PRUNING.stepTurns, 1);
+
+    const softThreshold = Math.max(1, Math.floor((contextWindowTokens * softPercent) / 100));
+    const pressure =
+      typeof triggerTokens === "number" && Number.isFinite(triggerTokens)
+        ? triggerTokens
+        : estimate?.estimated_input_tokens;
+    if (typeof pressure !== "number" || !Number.isFinite(pressure) || pressure < softThreshold) {
+      return null;
+    }
+
     const userBoundaries: number[] = [];
     for (let i = 0; i < messages.length; i += 1) {
-      if (messages[i]!.role === "user") userBoundaries.push(i);
+      if (isRealUserMessage(messages[i])) userBoundaries.push(i);
     }
-    const protectedCount = Math.max(0, Math.trunc(cfg.protectedTurns));
-    if (userBoundaries.length <= protectedCount) return null;
-    const pruneBefore = userBoundaries[userBoundaries.length - protectedCount]!;
+    const eligible = userBoundaries.length - protectedCount;
+    if (eligible <= 0) return null;
+    // Quantized watermark: advance `pruneBefore` in `step`-turn epochs starting
+    // from the first eligible turn (1, 1+step, 1+2*step, ...) so pruning can
+    // activate as soon as turns age past `protectedTurns` while keeping the
+    // pruned prefix byte-identical for `step` consecutive turns per epoch.
+    const prunedTurns = 1 + Math.floor((eligible - 1) / step) * step;
+    const pruneBefore = userBoundaries[prunedTurns];
+    if (pruneBefore === undefined || pruneBefore < 0 || pruneBefore >= messages.length) {
+      return null;
+    }
+
     const toolNames = new Map<string, string>();
     for (const message of messages) {
       if (message.role !== "assistant") continue;
@@ -1545,23 +2049,45 @@ export class ContextManager {
         );
         if (id && name && !toolNames.has(id)) toolNames.set(id, name);
       }
+      const meta = (message.meta || message._rind_meta) as Record<string, unknown> | undefined;
+      const metaCalls = Array.isArray(meta?.tool_calls) ? (meta!.tool_calls as unknown[]) : [];
+      for (const call of metaCalls) {
+        const id = String((call as Record<string, unknown>)?.id || "");
+        const name = String((call as Record<string, unknown>)?.name || "");
+        if (id && name && !toolNames.has(id)) toolNames.set(id, name);
+      }
     }
+
     let folded = 0;
     let charsSaved = 0;
     const out = messages.map((message, index) => {
       if (index >= pruneBefore) return message;
       if (message.role !== "tool") return message;
       const content = message.content;
-      if (typeof content !== "string" || content.length <= cfg.minChars) return message;
+      if (typeof content !== "string" || content.length <= minChars) return message;
       const callId = String(message.tool_call_id || "");
-      const preview = content.slice(0, Math.max(1, Math.trunc(cfg.previewChars)));
+      const toolName = toolNames.get(callId) || "unknown";
+      const preview = safeUtf16Prefix(content, previewLimit);
+      const errorMeta = parseToolErrorMeta(message, content);
+      const placeholder = errorMeta.isError
+        ? JSON.stringify({
+            ok: false,
+            ...(errorMeta.errorType ? { error_type: errorMeta.errorType } : {}),
+            tool: toolName,
+            tool_call_id: callId || "unknown",
+            chars: content.length,
+            pruned: "[tool output pruned for request budget]",
+            full_output: "persisted in this session's tool records (tool_calls.jsonl); re-read on demand",
+            preview,
+          })
+        : `[tool output pruned for request budget] tool=${toolName} ` +
+          `chars=${content.length} tool_call_id=${callId || "unknown"} ` +
+          `full_output=persisted in this session's tool records (tool_calls.jsonl); re-read on demand\n` +
+          `--- preview ---\n${preview}`;
+      // Net saving: never fold if placeholder overhead is not strictly shorter.
+      if (placeholder.length >= content.length) return message;
       folded += 1;
-      charsSaved += content.length - preview.length;
-      const placeholder =
-        `[tool output pruned for request budget] tool=${toolNames.get(callId) || "unknown"} ` +
-        `chars=${content.length} tool_call_id=${callId || "unknown"} ` +
-        `full_output=persisted in this session's tool records (tool_calls.jsonl); re-read on demand\n` +
-        `--- preview ---\n${preview}`;
+      charsSaved += content.length - placeholder.length;
       return { ...message, content: placeholder };
     });
     if (folded === 0) return null;
@@ -1626,7 +2152,9 @@ export class ContextManager {
     const hotMessageCount = Math.min(this.hotMessageLimit, hotConversationCount);
 
     let finalMessages = messages.map(m => stripInternalMessageFields(m));
-    let finalEstimate = this._estimator.estimateMessages(messages, { toolSchemas: options?.toolSchemas });
+    let finalEstimate = this._estimator.estimateMessages(finalMessages, {
+      toolSchemas: options?.toolSchemas,
+    });
 
     let droppedCount = 0;
     while (
@@ -1636,7 +2164,9 @@ export class ContextManager {
     ) {
       const previousTokens = finalEstimate.estimated_input_tokens;
       [messages, finalMessages] = this.rescueContext(messages, finalMessages);
-      finalEstimate = this._estimator.estimateMessages(messages, { toolSchemas: options?.toolSchemas });
+      finalEstimate = this._estimator.estimateMessages(finalMessages, {
+        toolSchemas: options?.toolSchemas,
+      });
       droppedCount += 1;
       if (droppedCount > 50 || finalEstimate.estimated_input_tokens >= previousTokens) {
         break;
@@ -1649,21 +2179,46 @@ export class ContextManager {
     }
     const contextWindowTokens = budget.resolvedContextWindowTokens();
 
-    // Soft tool-output pruning (view-only) shrinks the outbound request when the
-    // raw estimate crosses the soft threshold. Pressure status, usage percent,
-    // and the auto-compact decision are then computed on the pruned view, so
-    // pruning genuinely defers auto compaction. internal_messages and persisted
-    // JSONL keep the full contents; stats carry both estimates.
+    // Load usage anchor + compact generation once so pruning triggers on the
+    // server-calibrated active token estimate (when a valid anchor exists) and
+    // post-pruning pressure preserves calibration instead of falling back to
+    // uncalibrated local tokens when pruning drops below a pre-pruning anchor.
+    const compactGeneration = await this.getCompactGeneration(session);
+    const usage = await this.getLatestAssistantSamplingUsage(session);
+    const rawAutoCompactStatus = this.computeTokenPressureStatus({
+      usage,
+      compactGeneration,
+      model: session.model,
+      estimate: finalEstimate,
+    });
+
+    // Soft tool-output pruning (view-only) shrinks the outbound request when
+    // calibrated active tokens cross the soft threshold. Pass unstripped
+    // `messages` so synthetic `_rind_meta` kinds are visible to real-user turn
+    // detection, then strip internal `_` fields on the outbound model view.
     let modelMessages = finalMessages;
     let effectiveEstimate = finalEstimate;
-    const pruned = this.pruneToolOutputsForRequest(finalMessages, finalEstimate, contextWindowTokens);
+    let autoCompactStatus = rawAutoCompactStatus;
+    const pruned = this.pruneToolOutputsForRequest(
+      messages,
+      finalEstimate,
+      contextWindowTokens,
+      Number(rawAutoCompactStatus.auto_compact_active_tokens),
+    );
     if (pruned) {
-      modelMessages = pruned.messages;
+      modelMessages = pruned.messages.map(m => stripInternalMessageFields(m));
       effectiveEstimate = this._estimator.estimateMessages(modelMessages, {
         toolSchemas: options?.toolSchemas,
       });
+      autoCompactStatus = this.computeTokenPressureStatus({
+        usage,
+        compactGeneration,
+        model: session.model,
+        estimate: effectiveEstimate,
+        rawEstimateTokens: finalEstimate.estimated_input_tokens,
+        pruningApplied: true,
+      });
     }
-    const autoCompactStatus = await this.buildTokenPressureStatus(session, effectiveEstimate);
     const contextUsagePercent =
       effectiveEstimate.estimated_input_tokens / Math.max(1, contextWindowTokens);
 
@@ -1808,29 +2363,46 @@ export class ContextManager {
     return [internalMessages, finalMessages];
   }
 
-  private async buildTokenPressureStatus(
-    session: JsonlSessionStore,
-    finalEstimate: ContextEstimate,
-  ): Promise<Record<string, unknown>> {
+  private computeTokenPressureStatus(options: {
+    usage: Record<string, unknown>;
+    compactGeneration: number;
+    model?: string | null;
+    estimate: ContextEstimate;
+    rawEstimateTokens?: number;
+    pruningApplied?: boolean;
+  }): Record<string, unknown> {
     const budget = this._estimator.budget;
-    const compactGeneration = await this.getCompactGeneration(session);
-    const usage = await this.getLatestAssistantSamplingUsage(session);
+    const currentTokens = options.estimate.estimated_input_tokens;
     const anchor = this.resolveUsageAnchor({
-      usage,
-      currentTokens: finalEstimate.estimated_input_tokens,
-      compactGeneration,
-      model: session.model,
+      usage: options.usage,
+      currentTokens,
+      compactGeneration: options.compactGeneration,
+      model: options.model,
+      rawTokens: options.rawEstimateTokens,
+      pruningApplied: options.pruningApplied,
     });
 
     let localDelta = 0;
-    let activeTokens = finalEstimate.estimated_input_tokens;
+    let activeTokens = currentTokens;
     let tokenSource = "local_estimate";
     if (anchor.usable) {
       const anchorLocal = anchor.local_estimated_input_tokens as number;
       const anchorServer = anchor.server_input_tokens as number;
-      localDelta = Math.max(0, finalEstimate.estimated_input_tokens - anchorLocal);
-      const ratio = anchorRatio(anchorServer, anchorLocal);
-      activeTokens = anchorServer + Math.trunc(localDelta * ratio);
+      if (anchor.pruning_scaled) {
+        // Pruning shrank the outbound view below the anchor's local estimate
+        // while raw unpruned tokens remained >= anchorLocal; preserve the
+        // server calibration ratio proportionally rather than falling back to
+        // uncalibrated local tokens.
+        localDelta = currentTokens - anchorLocal;
+        activeTokens =
+          currentTokens > 0
+            ? Math.max(1, Math.round(anchorServer * (currentTokens / anchorLocal)))
+            : 0;
+      } else {
+        localDelta = Math.max(0, currentTokens - anchorLocal);
+        const ratio = anchorRatio(anchorServer, anchorLocal);
+        activeTokens = anchorServer + Math.trunc(localDelta * ratio);
+      }
       tokenSource = "assistant_usage_plus_local_delta";
     }
 
@@ -1841,7 +2413,7 @@ export class ContextManager {
       auto_compact_token_limit_reached: reached,
       auto_compact_active_tokens: activeTokens,
       auto_compact_token_source: tokenSource,
-      auto_compact_compact_generation: compactGeneration,
+      auto_compact_compact_generation: options.compactGeneration,
       auto_compact_anchor_usable: Boolean(anchor.usable),
       auto_compact_anchor_fallback_reason: anchor.fallback_reason,
       auto_compact_anchor_input_tokens: anchor.server_input_tokens,
@@ -1878,9 +2450,12 @@ export class ContextManager {
     currentTokens: number;
     compactGeneration: number;
     model?: string | null;
+    rawTokens?: number;
+    pruningApplied?: boolean;
   }): Record<string, unknown> {
     const result: Record<string, unknown> = {
       usable: false,
+      pruning_scaled: false,
       fallback_reason: null,
       server_input_tokens: null,
       local_estimated_input_tokens: null,
@@ -1928,8 +2503,17 @@ export class ContextManager {
       return result;
     }
     if (options.currentTokens < localEstimate) {
-      result.fallback_reason = "current_estimate_below_anchor";
-      return result;
+      if (
+        options.pruningApplied &&
+        typeof options.rawTokens === "number" &&
+        Number.isFinite(options.rawTokens) &&
+        options.rawTokens >= localEstimate
+      ) {
+        result.pruning_scaled = true;
+      } else {
+        result.fallback_reason = "current_estimate_below_anchor";
+        return result;
+      }
     }
     if (anchorModel && currentModel && anchorModel !== currentModel) {
       result.fallback_reason = "model_mismatch";
@@ -2088,11 +2672,55 @@ export function buildContextSnapshot(
     toolSchemas?: readonly Record<string, unknown>[] | null;
     capturedAt?: string | null;
     estimator?: ContextEstimator;
+    outboundMessages?: readonly Record<string, unknown>[] | null;
   },
 ): Record<string, unknown> {
   const safeStats = stats && typeof stats === "object" ? stats : {};
   const estimator = options?.estimator ?? new ContextEstimator();
-  const sections = buildSnapshotSections(messages, estimator);
+  const pruning =
+    safeStats.tool_output_pruning &&
+    typeof safeStats.tool_output_pruning === "object" &&
+    !Array.isArray(safeStats.tool_output_pruning)
+      ? (safeStats.tool_output_pruning as Record<string, unknown>)
+      : null;
+  const pruningApplied = Boolean(pruning?.applied);
+
+  // When soft tool-output pruning ran, overlay ONLY the pruned `role: "tool"`
+  // contents from `outboundMessages` onto shallow copies of `messages` so
+  // `_context_kind` sections stay intact, `user_intent_anchor` never leaks into
+  // snapshots, and `tool:*` section tokens match post-pruning `estimated_total`.
+  let snapshotMessages: readonly Record<string, unknown>[] = messages;
+  let overlaidOutboundTools = false;
+  if (pruningApplied && Array.isArray(options?.outboundMessages) && options.outboundMessages.length > 0) {
+    const outbound = options.outboundMessages;
+    const outboundToolsById = new Map<string, unknown>();
+    for (const m of outbound) {
+      if (m && typeof m === "object" && m.role === "tool" && m.tool_call_id) {
+        outboundToolsById.set(String(m.tool_call_id), m.content);
+      }
+    }
+    snapshotMessages = messages.map((msg, idx) => {
+      if (!msg || typeof msg !== "object" || msg.role !== "tool") return msg;
+      const atIdx = outbound[idx];
+      if (
+        atIdx &&
+        typeof atIdx === "object" &&
+        atIdx.role === "tool" &&
+        String(atIdx.tool_call_id || "") === String(msg.tool_call_id || "")
+      ) {
+        overlaidOutboundTools = true;
+        return { ...msg, content: atIdx.content };
+      }
+      const cid = String(msg.tool_call_id || "");
+      if (cid && outboundToolsById.has(cid)) {
+        overlaidOutboundTools = true;
+        return { ...msg, content: outboundToolsById.get(cid) };
+      }
+      return msg;
+    });
+  }
+
+  const sections = buildSnapshotSections(snapshotMessages, estimator);
   const toolSchemas = options?.toolSchemas ?? null;
   const toolSchemaTokens =
     toolSchemas && toolSchemas.length > 0 ? estimator.estimateToolSchemas(toolSchemas) : 0;
@@ -2113,10 +2741,41 @@ export function buildContextSnapshot(
   } else {
     estimatedTotal += toolSchemaTokens - (positiveInt(safeStats.tool_schema_tokens) ?? 0);
   }
+
+  // Fallback for direct callers of `buildContextSnapshot(internal_messages, stats)`
+  // that omit `outboundMessages` while `tool_output_pruning` is active: reconcile
+  // `tool:*` section tokens down by the pruned delta so section sums remain
+  // consistent with post-pruning `estimated_total`.
+  if (pruningApplied && !overlaidOutboundTools && pruning) {
+    const rawTotal = positiveInt(pruning.raw_estimated_input_tokens);
+    const prunedTotal = positiveInt(pruning.pruned_estimated_input_tokens);
+    const savedTokens =
+      rawTotal !== null && prunedTotal !== null && rawTotal > prunedTotal
+        ? rawTotal - prunedTotal
+        : 0;
+    if (savedTokens > 0) {
+      const toolSections = sections.filter(s => String(s.key || "").startsWith("tool:"));
+      const toolSum = toolSections.reduce((sum, s) => sum + Number(s.tokens || 0), 0);
+      if (toolSum > 0) {
+        const targetSum = Math.max(0, toolSum - savedTokens);
+        let remaining = targetSum;
+        for (let i = 0; i < toolSections.length; i += 1) {
+          const sec = toolSections[i]!;
+          const scaled =
+            i === toolSections.length - 1
+              ? Math.max(0, remaining)
+              : Math.min(remaining, Math.round((Number(sec.tokens || 0) * targetSum) / toolSum));
+          sec.tokens = scaled;
+          remaining -= scaled;
+        }
+      }
+    }
+  }
+
   const orderedSections = sections
     .sort((a, b) => Number(a._order) - Number(b._order))
     .map(({ _order, ...rest }) => rest);
-  return {
+  const snapshot: Record<string, unknown> = {
     captured_at: options?.capturedAt || localIsoTimestamp(),
     turn_id: String(turnId || ""),
     estimated_total: estimatedTotal,
@@ -2126,6 +2785,10 @@ export function buildContextSnapshot(
     ),
     sections: orderedSections,
   };
+  if (pruningApplied && pruning) {
+    snapshot.tool_output_pruning = { ...pruning };
+  }
+  return snapshot;
 }
 
 function buildSnapshotSections(
@@ -2144,7 +2807,10 @@ function buildSnapshotSections(
   };
 
   const estimateMsg = (msg: Record<string, unknown>): number =>
-    Math.max(0, Math.trunc(estimator.estimateMessages([msg]).estimated_input_tokens));
+    Math.max(
+      0,
+      Math.trunc(estimator.estimateMessages([stripInternalMessageFields(msg)]).estimated_input_tokens),
+    );
 
   const toolNames = new Map<string, string>();
   for (const msg of messages) {

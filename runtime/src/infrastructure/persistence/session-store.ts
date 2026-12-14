@@ -664,7 +664,7 @@ function applyCompactPair(
   projected.push(...compactReplacementBoundary(compaction));
   for (let i = cut; i < boundaryIndex; i++) {
     const m = messages[i];
-    if (m.role !== "system") projected.push({ ...m });
+    if (m.role !== "system" && !isCompactBoundaryMessage(m)) projected.push({ ...m });
   }
   for (let i = boundaryIndex + 1; i < messages.length; i++) {
     const m = messages[i];
