@@ -460,24 +460,30 @@ export const PLAN_GUARD_MAX_FIRES_PER_TURN = 1;
 // Plan-Guard: decide whether a turn about to end still has unfinished plan
 // steps worth one more sampling round. Pure so tests can cover every rail.
 //
-// Current-turn only: the plan must have been created/updated in this very
-// turn (`turnToolNames` contains "update_plan"). A plan.json left over from
-// an earlier turn is never consulted, so an abandoned plan cannot resurrect
-// itself as a post-delivery "zombie" reminder on later turns.
+// Current-turn only, and "current" means applied: `planUpdatedInTurn` is set
+// by the tool_result of an update_plan call that actually completed (see
+// isPlanAppliedResult). A call the model merely issued does not count: a
+// rejected one (ValidationError, truncated ToolArgsJSONError arguments, ...)
+// leaves the previous plan.json untouched, and that leftover — from an earlier
+// turn or from before the rejection — must never be read as this turn's plan.
+// `turnToolNames` therefore only feeds the pass-through rails.
 export function evaluatePlanGuard(options: {
   plan: readonly { step: string; status: string }[] | null;
   goalActive: boolean;
   unfinishedOnExitTasks: boolean;
+  /** An update_plan call completed in this turn, i.e. plan.json is this turn's. */
+  planUpdatedInTurn: boolean;
+  /** Tool names issued in this turn; read only by the delegate / ask_user_question rails. */
   turnToolNames: readonly string[] | ReadonlySet<string>;
   guardFiredCount: number;
 }): string[] | null {
   if (options.guardFiredCount >= PLAN_GUARD_MAX_FIRES_PER_TURN) return null;
+  if (!options.planUpdatedInTurn) return null;
   const toolNames = options.turnToolNames;
   const called = (name: string): boolean =>
     typeof (toolNames as ReadonlySet<string>).has === "function"
       ? (toolNames as ReadonlySet<string>).has(name)
       : (toolNames as readonly string[]).includes(name);
-  if (!called("update_plan")) return null;
   if (called("delegate") || called("ask_user_question")) {
     return null;
   }
@@ -489,6 +495,20 @@ export function evaluatePlanGuard(options: {
     .filter(Boolean)
     .slice(0, 5);
   return remaining.length > 0 ? remaining : null;
+}
+
+/**
+ * The only proof that update_plan applied a plan: its tool_result completed.
+ * `plan_updated` is raised as soon as the call is parsed, so it is also raised
+ * for a call the tool then rejects; rejected / failed / cancelled results leave
+ * the previous plan.json in place and must not count as an update.
+ */
+function isPlanAppliedResult(event: RuntimeEventBase): boolean {
+  return (
+    event.type === "tool_result" &&
+    event.tool_name === "update_plan" &&
+    event.status === "completed"
+  );
 }
 
 function compactDiagnostics(phaseDetail?: string | null): Record<string, unknown> | null {
@@ -631,7 +651,14 @@ export class TurnRunner {
       let steeringForSampling = false;
       let forceRescueNextBuild = false;
       let planGuardFired = 0;
+      // Tool names the model issued in this turn (recorded when parsed). Only
+      // the Plan-Guard pass-through rails read them; they never open the gate.
       const turnToolNames = new Set<string>();
+      // Plan-Guard gate: flips only on an update_plan tool_result that completed
+      // in this turn. A call the model merely issued is not enough — a rejected
+      // one leaves the previous plan.json on disk, which must not pass for this
+      // turn's plan.
+      let planUpdatedInTurn = false;
       let contextLengthRecoveryCount = 0;
       let imageNoticeSent = false;
       let initialRecoveryAttempt = await this.currentRecoveryAttempt(session);
@@ -639,12 +666,17 @@ export class TurnRunner {
       if (resume) {
         const pendingToolCalls = await this.pendingToolCalls(session);
         if (pendingToolCalls.length > 0) {
+          // The interrupted turn's calls continue under the same turn id, so
+          // they are this turn's calls: the pass-through rails see them like
+          // any other, and a pending update_plan counts only once it completes.
+          for (const call of pendingToolCalls) turnToolNames.add(call.name);
           for await (const event of this.toolProcessor.execute(
             session,
             pendingToolCalls,
             cancellationToken,
             turnId,
           )) {
+            if (isPlanAppliedResult(event)) planUpdatedInTurn = true;
             yield event;
           }
         }
@@ -930,6 +962,7 @@ export class TurnRunner {
             cancellationToken,
             turnId,
           )) {
+            if (isPlanAppliedResult(event)) planUpdatedInTurn = true;
             yield event;
           }
         }
@@ -948,7 +981,12 @@ export class TurnRunner {
           if (this.taskNotifications && (await this.taskNotifications.deliver(session)) > 0) {
             continue;
           }
-          const planReminder = await this.planGuardReminder(session, turnToolNames, planGuardFired);
+          const planReminder = await this.planGuardReminder(
+            session,
+            turnToolNames,
+            planUpdatedInTurn,
+            planGuardFired,
+          );
           if (planReminder) {
             planGuardFired += 1;
             await session.persistMessage("user", planReminder, { meta: { kind: "plan_guard" } });
@@ -1167,18 +1205,20 @@ export class TurnRunner {
     });
   }
 
-  /** Plan-Guard: compose the single-shot close-out reminder for a turn that
-   * updated its plan in this very turn and is about to end with unfinished
+  /** Plan-Guard: compose the single-shot close-out reminder for a turn whose
+   * update_plan actually completed and that is about to end with unfinished
    * steps, or null when any safety rail passes. */
   private async planGuardReminder(
     session: JsonlSessionStore,
     turnToolNames: ReadonlySet<string>,
+    planUpdatedInTurn: boolean,
     firedCount: number,
   ): Promise<string | null> {
-    // Current-turn gate and per-turn cap come first: unless update_plan ran in
-    // this turn the on-disk plan is never read (whatever its age), so no
-    // stale plan.json from an earlier turn can fire and no I/O is spent.
-    if (firedCount >= PLAN_GUARD_MAX_FIRES_PER_TURN || !turnToolNames.has("update_plan")) {
+    // Current-turn gate and per-turn cap come first: unless an update_plan call
+    // completed in this turn the on-disk plan is never read (whatever its
+    // age), so no leftover plan.json — from an earlier turn, or one a rejected
+    // call could not replace — can fire and no I/O is spent.
+    if (firedCount >= PLAN_GUARD_MAX_FIRES_PER_TURN || !planUpdatedInTurn) {
       return null;
     }
     try {
@@ -1204,6 +1244,7 @@ export class TurnRunner {
         plan,
         goalActive,
         unfinishedOnExitTasks,
+        planUpdatedInTurn,
         turnToolNames,
         guardFiredCount: firedCount,
       });

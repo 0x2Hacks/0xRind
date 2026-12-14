@@ -26,7 +26,7 @@ update_plan 严格用于当前轮次或其执行链中可直接执行的步骤�
 
 工具结果返回闭环状态，而不是简单确认：空列表返回 `Plan cleared — ready to deliver.`；所有步骤进入终态时返回 `Plan updated (3/3 completed — ready to deliver).`；仍有未完成步骤时返回 `Plan updated (2/4 completed; remaining: 1 in_progress, 1 pending). Finish executable steps or cancel/clear deferred, cross-date, or user-waiting items before final delivery.`。因此模型在起草最终回复之前就能看到未完成计数。
 
-Plan-Guard 只是兜底而非主要通道。在没有工具调用的采样轮次结束时，TurnRunner 每轮最多提醒一次，且仅当同一轮次调用过 update_plan、plan.json 中仍有 pending 或 in_progress 步骤时才会触发。早先轮次遗留的 plan.json 永远不会触发守卫。委派工作、待处理的 ask_user_question、任何未完成的 goal、运行中的 on_exit 任务，以及缺失或损坏的计划文件都会直接放行，不产生提醒。
+Plan-Guard 只是兜底而非主要通道。在没有工具调用的采样轮次结束时，TurnRunner 每轮最多提醒一次，且仅当同一轮次有一次 update_plan 调用实际执行成功、plan.json 中仍有 pending 或 in_progress 步骤时才会触发。模型发起但被拒绝的调用（计划不合法、参数 JSON 被截断）不算更新，因此早先轮次遗留的 plan.json 永远不会触发守卫；resume 恢复执行的 pending 调用遵循同一规则。委派工作、待处理的 ask_user_question、任何未完成的 goal、运行中的 on_exit 任务，以及缺失或损坏的计划文件都会直接放行，不产生提醒。
 
 ## 同一个计划只有一份当前值
 

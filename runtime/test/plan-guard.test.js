@@ -84,9 +84,36 @@ function toolCall(id, name, args) {
   return { id, name, arguments: JSON.stringify(args) };
 }
 
+/** A tool call whose raw argument string is used verbatim (e.g. JSON cut off mid-stream). */
+function rawToolCall(id, name, rawArguments) {
+  return { id, name, arguments: rawArguments };
+}
+
 /** A scripted sampling round in which the model calls update_plan (optionally with prose). */
 function planRound(id, plan, content = "") {
   return { tool_calls: [toolCall(id, "update_plan", { plan })], content };
+}
+
+/**
+ * Reproduce the on-disk state of a turn interrupted between persisting the
+ * assistant's tool call and executing it: the call is the tail assistant
+ * message, no tool result exists, and the turn state is still "running".
+ */
+async function seedInterruptedTurn(h, turnId, calls) {
+  await h.store.persistMessage("assistant", "", {
+    meta: { tool_calls: calls.map(c => ({ id: c.id, name: c.name, raw_args: c.arguments })) },
+  });
+  await h.store.persistTurnState(turnId, "running");
+}
+
+async function resumeTurn(runtime) {
+  const events = [];
+  for await (const event of runtime.runTurn({ resume: true })) events.push(event);
+  return events;
+}
+
+function toolResultFor(events, callId) {
+  return events.find(e => e.type === "tool_result" && e.tool_call_id === callId) || null;
 }
 
 /** Tool results exactly as the model saw them, keyed by tool_call_id (last write wins). */
@@ -192,7 +219,43 @@ const CLOSED_OUT_PLAN = [
   { step: "report back", status: "cancelled" },
 ];
 
-test("evaluatePlanGuard: current-turn gate, cap of 1, rails pass, only pending/in_progress steps listed (top 5)", () => {
+/**
+ * The two ways a model-issued update_plan is rejected by the real tool
+ * pipeline: a well-formed call the tool refuses (ValidationError), and a call
+ * whose argument JSON is truncated (ToolArgsJSONError, rejected before the
+ * tool even runs). In both shapes plan.json is left exactly as it was.
+ */
+const REJECTED_PLAN_CALLS = [
+  {
+    label: "ValidationError",
+    call: toolCall("tc_rejected_validation", "update_plan", { plan: [{ step: "x", status: "done" }] }),
+    resultStatus: "failed",
+    errorType: "ValidationError",
+  },
+  {
+    label: "truncated JSON",
+    call: rawToolCall("tc_rejected_truncated", "update_plan", '{"plan":[{"step":"verify the artifact","status":"in_pro'),
+    resultStatus: "rejected",
+    errorType: "ToolArgsJSONError",
+  },
+];
+
+/**
+ * A real first turn that leaves a legitimate, unfinished plan.json behind:
+ * the real tool writes the plan, Plan-Guard fires its single reminder, and the
+ * cap ends the turn with the plan still unfinished.
+ */
+const PRIOR_TURN_STEPS = [
+  planRound("tc_plan_prev", UNFINISHED_PLAN, "Plan recorded."),
+  { content: "Wrapping up early." }, // reminder fires
+  { content: "Still wrapping up." }, // cap -> turn ends, plan still unfinished
+];
+
+async function guardsOf(h) {
+  return guardMessages(await h.store.getMessagesSlice({ includeInternal: true }));
+}
+
+test("evaluatePlanGuard: applied-in-turn gate, cap of 1, rails pass, only pending/in_progress steps listed (top 5)", () => {
   const plan = [
     { step: "first", status: "completed" },
     { step: "  do this  ", status: "in_progress" },
@@ -201,69 +264,68 @@ test("evaluatePlanGuard: current-turn gate, cap of 1, rails pass, only pending/i
     { step: "extra one", status: "pending" },
     { step: "dropped", status: "cancelled" },
   ];
-  const base = { goalActive: false, unfinishedOnExitTasks: false, guardFiredCount: 0 };
+  // An update_plan call that actually completed this turn.
+  const base = {
+    goalActive: false,
+    unfinishedOnExitTasks: false,
+    planUpdatedInTurn: true,
+    turnToolNames: ["update_plan"],
+    guardFiredCount: 0,
+  };
   assert.deepEqual(
-    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"] }),
+    evaluatePlanGuard({ ...base, plan }),
     ["do this", "then that", "extra one"],
     "unfinished steps only, whitespace trimmed, blanks dropped",
   );
   const many = Array.from({ length: 6 }, (_, i) => ({ step: `step ${i}`, status: "pending" }));
-  assert.equal(
-    evaluatePlanGuard({ ...base, plan: many, turnToolNames: ["update_plan"] }).length,
-    5,
-    "top 5 only",
-  );
+  assert.equal(evaluatePlanGuard({ ...base, plan: many }).length, 5, "top 5 only");
 
   // Cap: at most ONE reminder per turn.
   assert.equal(PLAN_GUARD_MAX_FIRES_PER_TURN, 1, "per-turn cap is a single reminder");
-  assert.equal(
-    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"], guardFiredCount: 1 }),
-    null,
-    "cap (1) blocks a second fire",
-  );
-  assert.equal(
-    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"], guardFiredCount: 2 }),
-    null,
-    "cap blocks any further fire",
-  );
+  assert.equal(evaluatePlanGuard({ ...base, plan, guardFiredCount: 1 }), null, "cap (1) blocks a second fire");
+  assert.equal(evaluatePlanGuard({ ...base, plan, guardFiredCount: 2 }), null, "cap blocks any further fire");
 
-  // Current-turn gate: without an update_plan call in this turn an unfinished
-  // plan never fires, no matter what other tools ran (no cross-turn zombies).
+  // Applied-in-turn gate: unless an update_plan call completed in this turn an
+  // unfinished plan never fires, no matter what other tools ran (no cross-turn
+  // zombies).
   for (const names of [[], ["bash"], ["bash", "read_file", "edit_file", "write_file"], new Set(["bash"])]) {
     assert.equal(
-      evaluatePlanGuard({ ...base, plan, turnToolNames: names }),
+      evaluatePlanGuard({ ...base, plan, planUpdatedInTurn: false, turnToolNames: names }),
       null,
       `gate: ${[...names].join(",") || "(no tools)"}`,
     );
   }
+  // Requested is not applied: the model issued update_plan but the call was
+  // rejected/failed, so the plan.json on disk belongs to an earlier turn and
+  // is never read as this turn's plan.
+  for (const names of [["update_plan"], ["update_plan", "bash"], new Set(["bash", "update_plan"])]) {
+    assert.equal(
+      evaluatePlanGuard({ ...base, plan, planUpdatedInTurn: false, turnToolNames: names }),
+      null,
+      `rejected update_plan: ${[...names].join(",")}`,
+    );
+  }
 
-  // Pass-through rails stay green even when update_plan ran in this turn.
+  // Pass-through rails stay green even when update_plan applied in this turn.
   for (const names of [
     ["update_plan", "delegate"],
     ["update_plan", "ask_user_question"],
     ["delegate"],
     ["ask_user_question"],
     ["bash", "delegate"],
+    ["bash", "delegate", "ask_user_question"],
   ]) {
     assert.equal(evaluatePlanGuard({ ...base, plan, turnToolNames: names }), null, `rail: ${names.join(",")}`);
   }
+  assert.equal(evaluatePlanGuard({ ...base, plan, goalActive: true }), null, "active /goal defers");
   assert.equal(
-    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"], goalActive: true }),
-    null,
-    "active /goal defers",
-  );
-  assert.equal(
-    evaluatePlanGuard({ ...base, plan, turnToolNames: ["update_plan"], unfinishedOnExitTasks: true }),
+    evaluatePlanGuard({ ...base, plan, unfinishedOnExitTasks: true }),
     null,
     "pending on_exit tasks defer",
   );
-  assert.equal(evaluatePlanGuard({ ...base, plan: null, turnToolNames: ["update_plan"] }), null, "no plan file");
+  assert.equal(evaluatePlanGuard({ ...base, plan: null }), null, "no plan file");
   assert.equal(
-    evaluatePlanGuard({
-      ...base,
-      plan: [{ step: "only", status: "completed" }],
-      turnToolNames: ["update_plan"],
-    }),
+    evaluatePlanGuard({ ...base, plan: [{ step: "only", status: "completed" }] }),
     null,
     "fully done plan",
   );
@@ -517,6 +579,100 @@ test("plan_guard never fires on a stale plan.json from a prior turn when update_
       "still exactly the turn-1 reminder on disk",
     );
     assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN, "turn 2 left the stale plan untouched");
+  }
+});
+
+test("plan_guard never resurrects a prior-turn plan.json when this turn's update_plan is rejected (ValidationError, truncated JSON)", async t => {
+  for (const rejected of REJECTED_PLAN_CALLS) {
+    const h = await harness(t, [
+      ...PRIOR_TURN_STEPS,
+      // Turn 2: the model tries to update the plan and the real pipeline rejects the call...
+      { tool_calls: [rejected.call], content: "Trying to update the plan." },
+      { content: "Done anyway." }, // quiet round -> the prior-turn plan must stay silent
+      { content: "Should never be sampled." },
+    ]);
+    const first = await runTurn(h.runtime, "first request");
+    assert.ok(first.some(e => e.type === "turn_completed"), `${rejected.label}: turn 1 completes`);
+    assert.equal((await guardsOf(h)).length, 1, `${rejected.label}: turn 1 — the legitimately updated plan got its single reminder`);
+    assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN, `${rejected.label}: legit unfinished plan on disk`);
+
+    const second = await runTurn(h.runtime, "second request");
+    assert.ok(second.some(e => e.type === "turn_completed"), `${rejected.label}: turn 2 completes`);
+    assert.equal(second.filter(e => e.type === "turn_failed").length, 0);
+    // The call really was rejected...
+    const result = toolResultFor(second, rejected.call.id);
+    assert.equal(result?.status, rejected.resultStatus, `${rejected.label}: tool_result status`);
+    assert.equal(result?.error_type, rejected.errorType, `${rejected.label}: tool_result error_type`);
+    assert.match(
+      modelToolResults(h.client).get(rejected.call.id),
+      new RegExp(`"error_type": "${rejected.errorType}"`),
+      `${rejected.label}: the model saw the rejection`,
+    );
+    // ...so plan.json is still the prior turn's, untouched.
+    assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN, `${rejected.label}: rejected call left plan.json alone`);
+    // Plan-Guard must not read that leftover as this turn's plan.
+    const guards = await guardsOf(h);
+    assert.equal(guards.length, 1, `${rejected.label}: a rejected update_plan never resurrects the prior-turn plan`);
+    assert.ok(!JSON.stringify(second).includes("Plan-Guard"), `${rejected.label}: no guard text in turn 2 events`);
+    assert.equal(h.client.seenMessages.length, 5, `${rejected.label}: turn 2 — plan round, single quiet round, guard silent`);
+  }
+});
+
+test("plan_guard on resume: a pending update_plan that completes fires once; a rejected one never resurrects the prior-turn plan", async t => {
+  // A — The interrupted turn's pending update_plan completes on resume. It is
+  // this turn's plan, so the single reminder fires exactly as in the normal path.
+  {
+    const h = await harness(t, [
+      { content: "Wrapping up early." }, // quiet round after the resumed call -> reminder fires
+      { content: "Fallback close-out." }, // cap -> turn ends
+      { content: "Should never be sampled." },
+    ]);
+    await h.store.persistUserInput("first request");
+    await seedInterruptedTurn(h, "turn_interrupted_ok", [toolCall("tc_pending_ok", "update_plan", { plan: UNFINISHED_PLAN })]);
+    assert.equal(fs.existsSync(path.join(h.store.sessionBasePath, "plan.json")), false, "the interrupted call never ran");
+
+    const events = await resumeTurn(h.runtime);
+    assert.ok(events.some(e => e.type === "turn_completed"), "resumed turn completes");
+    assert.equal(toolResultFor(events, "tc_pending_ok")?.status, "completed", "the pending call completed on resume");
+    assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN, "plan.json written by the resumed call");
+
+    const guards = await guardsOf(h);
+    assert.equal(guards.length, 1, "the resumed plan is this turn's plan -> exactly one reminder");
+    assert.match(String(guards[0].content), /1\. verify the artifact/);
+    assert.equal(h.client.seenMessages.length, 2, "quiet round (reminder), capped quiet round -> end");
+  }
+
+  // B — The pending update_plan is rejected on resume while a prior-turn plan
+  // is on disk: the rejection must not turn that leftover into a reminder.
+  for (const rejected of REJECTED_PLAN_CALLS) {
+    const h = await harness(t, [
+      ...PRIOR_TURN_STEPS,
+      { content: "Done anyway." }, // quiet round after the resumed call -> guard must stay silent
+      { content: "Should never be sampled." },
+    ]);
+    await runTurn(h.runtime, "first request");
+    assert.equal((await guardsOf(h)).length, 1, `${rejected.label}: turn 1 — one reminder`);
+    assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN);
+
+    // Turn 2 is interrupted before its (invalid) update_plan executes.
+    await h.store.persistUserInput("second request");
+    await seedInterruptedTurn(h, "turn_interrupted_bad", [rejected.call]);
+    const sampledBefore = h.client.seenMessages.length;
+
+    const events = await resumeTurn(h.runtime);
+    assert.ok(events.some(e => e.type === "turn_completed"), `${rejected.label}: resumed turn completes`);
+    assert.equal(toolResultFor(events, rejected.call.id)?.status, rejected.resultStatus, `${rejected.label}: pending call rejected on resume`);
+    assert.deepEqual(loadPlanIfExists(h.store.sessionBasePath), UNFINISHED_PLAN, `${rejected.label}: prior-turn plan untouched`);
+    assert.equal(
+      (await guardsOf(h)).length,
+      1,
+      `${rejected.label}: still only turn 1's reminder — the resumed rejection never resurrects the plan`,
+    );
+    assert.equal(
+      h.client.seenMessages.length,
+      sampledBefore + 1,
+      `${rejected.label}: resumed turn — single quiet round, guard silent`,
+    );
   }
 });
 
