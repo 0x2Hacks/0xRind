@@ -304,6 +304,16 @@ export class ShellSessionPool {
 
 const PRE_HANDOFF_BUFFER_LIMIT = 512 * 1024;
 
+// task_control(action="wait") may block for up to MAX_TASK_WAIT_MS per call. One
+// notify=on_exit task absorbs at most WAIT_TIMEOUT_BUDGET timed-out waits before further
+// waits are refused with WaitBudgetExceeded: on_exit resumes the session by itself when the
+// task exits, so blocking again only costs a round trip. notify=manual tasks never resume
+// the session, so they are exempt and keep their waits.
+const MAX_TASK_WAIT_MS = 300000;
+const WAIT_TIMEOUT_BUDGET = 2;
+const WAIT_BUDGET_EXCEEDED_MESSAGE =
+  "Task is still running (notify=on_exit). Do not keep polling wait; end your turn now and Rind will automatically resume this session when the task exits.";
+
 interface BufferedChunk {
   stream: "stdout" | "stderr";
   raw: Buffer;
@@ -335,6 +345,8 @@ interface ProcessRecord {
   finished: AsyncEvent;
   started: AsyncEvent;
   waiters: Set<AsyncEvent>;
+  // Timed-out task_control(action="wait") calls on this task; counted for notify=on_exit only.
+  wait_timeouts: number;
   saveChain: Promise<void>;
   handed_off: boolean;
   release_requested: boolean;
@@ -676,6 +688,7 @@ export class ProcessSupervisor {
       finished: new AsyncEvent(),
       started: new AsyncEvent(),
       waiters: new Set(),
+      wait_timeouts: 0,
       saveChain: Promise.resolve(),
       handed_off: false,
       release_requested: false,
@@ -987,7 +1000,22 @@ export class ProcessSupervisor {
       await this.terminateRecord(record, "cancelled", "Explicit task cancellation");
       reason = record.finished.isSet() ? "finished" : "yield_timeout";
     } else if (action === "wait") {
+      if (
+        !record.finished.isSet() &&
+        record.notify === "on_exit" &&
+        record.wait_timeouts >= WAIT_TIMEOUT_BUDGET
+      ) {
+        return {
+          status: "error",
+          result_str: "",
+          error_type: "WaitBudgetExceeded",
+          error_msg: WAIT_BUDGET_EXCEEDED_MESSAGE,
+        };
+      }
       reason = await this.waitRecord(record, waitMs, cancellationToken);
+      if (reason === "yield_timeout" && record.notify === "on_exit") {
+        record.wait_timeouts += 1;
+      }
     }
     return await this.buildResult("task_control", record, reason, maxOutputChars, cursor);
   }
@@ -1674,7 +1702,7 @@ export class ShellTools {
         }
       }
       if (waitMs !== null) {
-        integer(waitMs, "wait_ms", 1000, 60000);
+        integer(waitMs, "wait_ms", 1000, MAX_TASK_WAIT_MS);
       }
       const result = await this.supervisor.control(action, sessionId, taskId, {
         waitMs: waitMs ?? 30000,
@@ -1816,8 +1844,8 @@ export function buildShellToolSpecs(
           wait_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: 60000,
-            description: "wait only; defaults to 30000 (1000..60000).",
+            maximum: MAX_TASK_WAIT_MS,
+            description: `wait only; defaults to 30000 (1000..${MAX_TASK_WAIT_MS}). For a notify=on_exit task, after ${WAIT_TIMEOUT_BUDGET} timed-out waits further waits are refused: end the turn instead; the session resumes automatically when the task exits.`,
           },
           max_output_chars: { type: "integer", default: 20000, minimum: 1, maximum: 50000 },
           page_token: {

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   BashPolicy,
+  DefaultToolRegistry,
   ProcessSupervisor,
   ShellSessionPool,
   ShellTools,
@@ -13,6 +14,7 @@ import {
   TaskJournal,
   ToolOutputStore,
   ToolResultNormalizer,
+  buildShellToolSpecs,
 } from "../dist/index.js";
 
 const OUTPUT_TRUNCATED_MARKER = "\n\n...[OUTPUT TRUNCATED]...\n\n";
@@ -536,4 +538,153 @@ test("Lazy promotion via releaseWait, active-only monitorTasks, and oversized fo
 
   const afterFinish = await shellTools.monitorTasks(sessionId);
   assert.equal(afterFinish.tasks.length, 0, "Completed task must be immediately evicted from monitorTasks");
+});
+
+test("task_control wait: wait_ms up to 5 minutes, releaseWait interrupts a long wait promptly, notify=on_exit tasks refuse the third timed-out wait, notify=manual tasks are exempt, and a finished task is never refused", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-wait-budget-"));
+  const sessionsDir = path.join(tmp, "sessions");
+  const workspace = path.join(tmp, "workspace");
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const shellTools = new ShellTools(new ToolOutputStore(sessionsDir));
+  // Every call takes the registry path that ToolExecutor.executeAsync uses for real tool calls.
+  const registry = new DefaultToolRegistry(buildShellToolSpecs(shellTools, workspace));
+  t.after(async () => {
+    await shellTools.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  const sessionId = "sess_wait_budget";
+  const state = shellTools.pool.getState(sessionId, workspace);
+  const control = async (action, taskId, waitMs) =>
+    JSON.parse(
+      await registry.callAsync("task_control", {
+        action,
+        task_id: taskId,
+        ...(waitMs === undefined ? {} : { wait_ms: waitMs }),
+        _session_id: sessionId,
+      }),
+    );
+  const timedWait = async (taskId, waitMs) => {
+    const startedAt = Date.now();
+    const res = await control("wait", taskId, waitMs);
+    return { res, elapsedMs: Date.now() - startedAt, waitMs };
+  };
+  // A real process that keeps running until its own signal file appears.
+  const startHeldTask = async (label, notify) => {
+    const signalFile = path.join(tmp, `${label}-done.txt`);
+    const script = path.join(tmp, `${label}.mjs`);
+    await writeFile(
+      script,
+      [
+        'import { existsSync } from "node:fs";',
+        `const doneFile = ${JSON.stringify(signalFile)};`,
+        'const timer = setInterval(() => {',
+        '  if (existsSync(doneFile)) {',
+        '    clearInterval(timer);',
+        '    process.exit(0);',
+        '  }',
+        '}, 25);',
+      ].join("\n"),
+      "utf8",
+    );
+    const started = JSON.parse(
+      await shellTools.bash(
+        nodeScriptCommand(state.shell_backend, script),
+        workspace,
+        0,
+        null,
+        notify,
+        { _session_id: sessionId, _workspace_root: workspace, _idempotency_key: `call_${label}` },
+      ),
+    );
+    assert.equal(started.ok, true, JSON.stringify(started));
+    assert.equal(started.data.return_reason, "yield_timeout");
+    assert.equal(started.data.handoff, true);
+    assert.equal(started.data.notify, notify);
+    return { taskId: started.data.task_id, signalFile };
+  };
+  const assertTimedOut = ({ res, elapsedMs }) => {
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.data.status, "running");
+    assert.equal(res.data.return_reason, "yield_timeout");
+    assert.ok(elapsedMs >= 900, `a timed-out wait must block for wait_ms (took ${elapsedMs}ms)`);
+  };
+  const assertRefused = ({ res, elapsedMs, waitMs }) => {
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.tool, "task_control");
+    assert.equal(res.error_type, "WaitBudgetExceeded");
+    assert.equal(
+      res.error,
+      "Task is still running (notify=on_exit). Do not keep polling wait; end your turn now and Rind will automatically resume this session when the task exits.",
+    );
+    assert.equal(res.data, undefined, "a refused wait carries no task payload");
+    assert.ok(elapsedMs < waitMs / 2, `a refused wait must return without blocking (took ${elapsedMs}ms)`);
+  };
+
+  const [budgetTaskId, manualTaskId, releasedTaskId, finishedTaskId] = await Promise.all([
+    (async () => {
+      // notify=on_exit: the first two timed-out waits block for wait_ms; the third and later ones return at once.
+      const { taskId } = await startHeldTask("budget", "on_exit");
+      assertTimedOut(await timedWait(taskId, 1000));
+      assertTimedOut(await timedWait(taskId, 1000));
+      assertRefused(await timedWait(taskId, 5000));
+      assertRefused(await timedWait(taskId, 5000));
+      // read is not a wait: it keeps working for a task whose waits are refused.
+      const read = await control("read", taskId);
+      assert.equal(read.ok, true, JSON.stringify(read));
+      assert.equal(read.data.status, "running");
+      return taskId;
+    })(),
+    (async () => {
+      // notify=manual tasks never resume the session by themselves: their waits are neither counted nor refused.
+      const { taskId } = await startHeldTask("manual", "manual");
+      for (let i = 0; i < 3; i += 1) {
+        assertTimedOut(await timedWait(taskId, 1000));
+      }
+      return taskId;
+    })(),
+    (async () => {
+      // A 5-minute wait_ms is accepted, and releaseWait (what steering and follow-up input call) ends it at once.
+      const { taskId } = await startHeldTask("released", "on_exit");
+      const startedAt = Date.now();
+      const pending = control("wait", taskId, 300000);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      assert.equal(shellTools.supervisor.releaseWait(sessionId, taskId), true);
+      const released = await pending;
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(released.ok, true, JSON.stringify(released));
+      assert.equal(released.data.return_reason, "released");
+      assert.ok(elapsedMs < 5000, `releaseWait must interrupt a long wait promptly (took ${elapsedMs}ms)`);
+      // A released wait is not a timeout: the budget is still two timed-out waits, then the next one is refused.
+      assert.equal(released.data.wait_timeouts, undefined, "the wait budget stays internal");
+      assertTimedOut(await timedWait(taskId, 1000));
+      assertTimedOut(await timedWait(taskId, 1000));
+      assertRefused(await timedWait(taskId, 5000));
+      return taskId;
+    })(),
+    (async () => {
+      // A task that exits before the third wait answers as finished; the budget never hides a completed task.
+      const { taskId, signalFile } = await startHeldTask("finished", "on_exit");
+      assertTimedOut(await timedWait(taskId, 1000));
+      assertTimedOut(await timedWait(taskId, 1000));
+      await writeFile(signalFile, "done\n", "utf8");
+      let status = "";
+      for (let i = 0; i < 200 && status !== "completed"; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        status = String((await control("read", taskId)).data.status);
+      }
+      assert.equal(status, "completed");
+      const done = await timedWait(taskId, 300000);
+      assert.equal(done.res.ok, true, JSON.stringify(done.res));
+      assert.equal(done.res.error_type, undefined);
+      assert.equal(done.res.data.status, "completed");
+      assert.ok(["finished", undefined].includes(done.res.data.return_reason), JSON.stringify(done.res.data));
+      return taskId;
+    })(),
+  ]);
+  for (const taskId of [budgetTaskId, manualTaskId, releasedTaskId, finishedTaskId]) {
+    assert.ok(taskId, "every scenario must own a real task");
+  }
 });

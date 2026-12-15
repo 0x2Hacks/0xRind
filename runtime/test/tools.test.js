@@ -28,11 +28,19 @@ test("shell task contracts reject invalid ranges and combinations with actionabl
   const shell = new ShellTools(new ToolOutputStore(tmp));
   t.after(async () => { await shell.close(); await rm(tmp, { recursive: true, force: true }); });
   const registry = new DefaultToolRegistry(buildShellToolSpecs(shell, tmp));
-  for (const wait_ms of [0, 999, 60001, 1.5]) {
+  for (const wait_ms of [0, 999, 300001, 1.5]) {
     const result = JSON.parse(await registry.callAsync("task_control", { action: "wait", task_id: "missing", wait_ms }));
     assert.equal(result.error_type, "InvalidArguments");
-    assert.match(result.error, /1000\.\.60000/);
+    assert.match(result.error, /1000\.\.300000/);
   }
+  // The 5-minute cap passes validation end to end: the call proceeds past the range check to the task lookup.
+  const capped = JSON.parse(await registry.callAsync("task_control", { action: "wait", task_id: "missing", wait_ms: 300000 }));
+  assert.equal(capped.ok, false);
+  assert.equal(capped.error_type, "NotFound");
+  const waitSchema = registry.schemas.find(tool => tool.function.name === "task_control").function.parameters.properties.wait_ms;
+  assert.deepEqual({ type: waitSchema.type, minimum: waitSchema.minimum, maximum: waitSchema.maximum }, { type: "integer", minimum: 1000, maximum: 300000 });
+  assert.match(waitSchema.description, /1000\.\.300000/);
+  // bash keeps its own 60-second yield cap.
   for (const yield_time_ms of [-1, 60001, 1.5]) {
     const result = JSON.parse(await registry.callAsync("bash", { command: "echo never", yield_time_ms }));
     assert.equal(result.error_type, "InvalidArguments");

@@ -30,7 +30,7 @@ Closing it only hides it; the work is still running. These console tasks are not
 
 ## Letting the model take over for you
 
-The model can keep operating on them with the `task_control` tool: list tasks, read output (bounded), wait for a limited time, cancel. So asking something like "are the tests done yet?" works directly — it goes and reads the output instead of blindly re-running.
+The model can keep operating on them with the `task_control` tool: list tasks, read output (bounded), wait for a limited time, cancel. So asking something like "are the tests done yet?" works directly — it goes and reads the output instead of blindly re-running. One wait lasts at most five minutes, and after two timed-out waits on the same task Rind refuses further waits: the model ends its turn, which resumes automatically when the task exits.
 
 ## Goals that span turns
 

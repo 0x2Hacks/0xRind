@@ -20,6 +20,8 @@ flowchart TD
 
 stdin 为 DEVNULL，因此不支持交互式输入。Windows 用 Job Object 管进程树，Unix 用新的进程会话/进程组；取消针对拥有的进程树。输出一边排空一边落盘，读游标绑定 task_id，多读者各自推进，不抢走彼此输出。
 
+`task_control(action="wait")` 单次最多阻塞 5 分钟（`wait_ms`，默认 30 秒），steering 或 follow-up 输入仍会立即释放它。等待不是任务报告完成的方式：notify=on_exit 的任务退出时会自动续跑会话，因此同一任务累计两次等待超时后，再次 wait 直接返回 WaitBudgetExceeded，提示模型结束回合。notify=manual 的任务永远不会自动续跑会话，所以它的等待既不计数也永不拦截。计数只保存在内存中的任务记录上；已经结束的任务总是按已完成返回。
+
 BashPolicy 是少量危险命令的调用过滤，不是脚本沙箱。Worker 关闭要停止 owned tasks；交给后台也不意味着可以留下独立守护进程。
 
 代码入口：[ShellTools](../../../runtime/src/infrastructure/tools/shell-tools.ts)、[进程监督](../../../runtime/src/infrastructure/tools/shell-tools.ts)、[进程树](../../../runtime/src/infrastructure/tools/shell-tools.ts)。验证：[Shell 参数与生命周期](../../../runtime/test/tools.test.js)、[进程监督](../../../runtime/test/tools.test.js)。
