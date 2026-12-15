@@ -136,7 +136,7 @@ test("direct CLI captures activity, rejects ambiguous teams, and the manager has
   const managerPrompt = requests.at(-1).messages.filter(message => message.role === "system").map(message => message.content).join("\n");
   assert.match(managerPrompt, /only through agent_management/);
   const question = requests.at(-1).tools.find(tool => tool.function.name === "ask_user_question").function;
-  assert.match(question.description, /genuine ambiguity/);
+  assert.match(question.description, /decision they must own/);
   const questionItemProps = question.parameters.properties.questions.items.properties;
   assert.match(questionItemProps.options.description, /Recommended/);
   assert.match(questionItemProps.options.description, /Never include an "Other"/);
