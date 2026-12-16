@@ -381,7 +381,7 @@ Help (press `?`; an excerpt of the Status group in the left column):
 
 When the main area is under 90 columns (`DETAIL_AT`, agents-view.js `:13`), the right panel moves below the list; the `◔ Waiting 1h50` on the row does not change. A tree narrower than 56 columns already draws `Working` as `●` alone, and draws `Waiting` as `◔` alone.
 
-Side effects (worth knowing; each can be vetoed):
+Side effects (worth knowing; accepted on 2026-12-16, see section 8):
 
 - The top bar's `● 3 Working` does not follow the team row. The top bar counts `memberships.status === "Working"` itself (agents-view.js `:380`); it does not read `teamSummary`, and the status value is still `Working`. So in the frame across the threshold the top bar says `● 3 Working` and the team row says `● 2`: the first answers "how many members are still in a turn", the second "how many members are getting work done".
 - `teamSummary` has one more count, `waiting`, and nothing on screen shows it. The only place that lists `working` is the team panel's `Members` line, and that panel cannot be reached in the production interface (`view.entries` comes only from `entriesFor`, which has no team row), so a waiting count there would be visible in tests only; on 2026-12-16 it was decided not to show it. The count is used only to check the team row's `● N`.
@@ -438,13 +438,13 @@ Settled (2026-12-16):
 4. `long_wait_changed` is on `OBSERVE_EVENTS`.
 5. Where the threshold is set: the `longWaitMs` construction option and `RIND_LONG_WAIT_MS`; production leaves it unset, which is 60 minutes.
 6. The team panel's `Members` line shows no waiting count (2026-12-16): that panel cannot be reached in the production interface, so the count would be visible in tests only.
+7. The top bar's `● N Working` and the team row's `● N` measure different things (section 6, "Side effects"): accepted as they are (2026-12-16). The first answers "how many members are still in a turn", the second "how many members are getting work done".
 
 Still open:
 
 1. When Tier 1 ships. The code is committed locally in RindTest only; not pushed, not deployed, and production was not restarted.
-2. The top bar's `● N Working` and the team row's `● N` measure different things (section 6, "Side effects"); whether that is accepted.
-3. Whether Tier 2's global schema change is acceptable.
-4. Whether the budget rule applies after Tier 3's lane switch.
+2. Whether Tier 2's global schema change is acceptable.
+3. Whether the budget rule applies after Tier 3's lane switch.
 
 ## 9. Reproducing the numbers
 
