@@ -191,6 +191,14 @@ export function acquireWorkerLock(
   }
 }
 
+// The long-wait threshold the Runtime reports at. Unset in production, which leaves the
+// default next to LONG_WAIT_MS in shell-tools.ts; RIND_LONG_WAIT_MS is how a test reaches a
+// worker that the shared Runtime starts as a child process. Anything that is not a positive
+// number of milliseconds is ignored.
+function resolveLongWaitMs(override: number | undefined): number | undefined {
+  return positiveInt(override ?? process.env.RIND_LONG_WAIT_MS, null) ?? undefined;
+}
+
 export class RuntimeWorker {
   readonly workspaceRoot: string;
   sessionId: string | null;
@@ -217,6 +225,9 @@ export class RuntimeWorker {
     enableUserQuestion?: boolean;
     externalTool?: ExternalTool | null;
     externalToolConfigPath?: string | null;
+    // Tests cross the long-wait threshold with real, short waits; production leaves it unset.
+    // RIND_LONG_WAIT_MS reaches a worker that the shared Runtime starts as a child process.
+    longWaitMs?: number;
   }) {
     this.workspaceRoot = validateWorkspaceRoot(options.workspaceRoot);
     this.userExternalToolConfigPath = options.externalToolConfigPath
@@ -237,7 +248,9 @@ export class RuntimeWorker {
       }),
       toolOutputStore,
     });
-    this.shellTools = new ShellTools(toolOutputStore);
+    this.shellTools = new ShellTools(toolOutputStore, {
+      longWaitMs: resolveLongWaitMs(options.longWaitMs),
+    });
     this.webSessions = new WebSessions();
     this.providerService = new ProviderServiceImpl();
     this.repository = new SessionService({

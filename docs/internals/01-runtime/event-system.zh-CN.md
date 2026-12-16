@@ -17,7 +17,7 @@ flowchart LR
 
 assistant_delta、tool_input_delta、tool_progress 等增量事件用于即时展示；turn_started、assistant_message_completed、tool_requested、tool_result 和终态等属于 durable 类。任务更新跨回合到达，使用空 turn_id 和原始 origin_turn_id，不会把旧回合重新激活。Dispatcher 按连接维护序号，会话的内容事件只发给已订阅的连接。
 
-生命周期事件是例外。`OBSERVE_EVENTS`（turn_started、各终态、user_question_requested 与 user_question_answered、background_wait_changed、会话改名与删除等）加上 `ask_user_question` 的 tool 结果不受订阅门限制：Worker 自行唤醒的会话——team delivery、排队的 follow-up、重启后的 continuation——从未被订阅，而共享 Runtime 的会话列表与空闲判定恰恰只依赖这些事件。观察者只收到生命周期事件；打开该会话的窗口通过 `session/replay` 重建内容。这份清单放在 protocol 包里，Dispatcher 与共享 Runtime 共用，不会漂移。
+生命周期事件是例外。`OBSERVE_EVENTS`（turn_started、各终态、user_question_requested 与 user_question_answered、background_wait_changed、long_wait_changed、会话改名与删除等）加上 `ask_user_question` 的 tool 结果不受订阅门限制：Worker 自行唤醒的会话——team delivery、排队的 follow-up、重启后的 continuation——从未被订阅，而共享 Runtime 的会话列表与空闲判定恰恰只依赖这些事件。观察者只收到生命周期事件；打开该会话的窗口通过 `session/replay` 重建内容。这份清单放在 protocol 包里，Dispatcher 与共享 Runtime 共用，不会漂移。`long_wait_changed` 报告运行中的回合在一项任务上累计的超时等待，越过长等待阈值后才发出；它只报告、不落盘，所以 `session/replay` 里没有它，Runtime 重启后计数从零开始。
 
 按 durable 事件计数的客户端只能数它自己订阅来的事件。消息网关把 replay 游标记为已收到的 durable 信封数，而仅含生命周期事件的那条流只是这个序列的子集，所以 `TurnPump.handleEvent` 会忽略当前连接尚未订阅的会话的实时事件（`WorkerClient.hasSubscription`）。订阅按连接记录：新进程从磁盘恢复路由时并未订阅，重连打开的新连接在 `catchUp()` 运行之前也什么都没有订阅。replay 信封来自这次追赶，不受影响。
 

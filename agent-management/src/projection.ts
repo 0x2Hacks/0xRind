@@ -5,7 +5,7 @@ import { activeRun, memberKey, type Approval, type Delegation, type Membership, 
 // What the shared Runtime reports for one session right now.
 // background: jobs a session started that still run; it resumes when they finish.
 // title: set when the conversation was renamed since its history was read.
-export interface LiveSession { id: string; workspace: string; turn: "idle" | "running" | "question"; startedAt: string; updatedAt: string; watchers: number; background?: { count: number; commands: string[]; startedAt: string } | null; title?: string }
+export interface LiveSession { id: string; workspace: string; turn: "idle" | "running" | "question"; startedAt: string; updatedAt: string; watchers: number; background?: { count: number; commands: string[]; startedAt: string } | null; title?: string; longWait?: { task_id: string; waited_ms: number; timed_out_waits: number; command: string }[] | null }
 
 // Not thinking, but not stopped: the turn ended and its jobs still run.
 const runningJob = (live?: LiveSession) => live?.turn === "idle" && (live.background?.count || 0) > 0;

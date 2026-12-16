@@ -314,6 +314,12 @@ const WAIT_TIMEOUT_BUDGET = 2;
 const WAIT_BUDGET_EXCEEDED_MESSAGE =
   "Task is still running (notify=on_exit). Do not keep polling wait; end your turn now and Rind will automatically resume this session when the task exits.";
 
+// Observation only. Once a task's timed-out waits add up to LONG_WAIT_MS, the Runtime reports
+// it in the live table (ProcessSupervisor.longWaitingTasks) so a person can see a member held
+// in a wait loop. Both notify lanes count. Nothing here reaches the model or the journal, and
+// below the threshold nothing is reported at all.
+const LONG_WAIT_MS = 60 * 60 * 1000;
+
 interface BufferedChunk {
   stream: "stdout" | "stderr";
   raw: Buffer;
@@ -347,6 +353,10 @@ interface ProcessRecord {
   waiters: Set<AsyncEvent>;
   // Timed-out task_control(action="wait") calls on this task; counted for notify=on_exit only.
   wait_timeouts: number;
+  // Timed-out waits added up so far, for either notify lane. In memory only: never saved and
+  // never returned to the model.
+  wait_timed_out_ms: number;
+  wait_timed_out_count: number;
   saveChain: Promise<void>;
   handed_off: boolean;
   release_requested: boolean;
@@ -573,10 +583,13 @@ export class ProcessSupervisor {
   private closed = false;
   private readonly closedSessions = new Set<string>();
   private observer: ((event: Record<string, unknown>) => void) | null = null;
+  private readonly longWaitMs: number;
 
-  constructor(options?: { maxTasks?: number; journal?: TaskJournal | null }) {
+  constructor(options?: { maxTasks?: number; journal?: TaskJournal | null; longWaitMs?: number }) {
     this.maxTasks = options?.maxTasks ?? 64;
     this.journal = options?.journal ?? null;
+    // The threshold is injectable so tests can cross it with real, short waits.
+    this.longWaitMs = options?.longWaitMs ?? LONG_WAIT_MS;
   }
 
   setObserver(observer: ((event: Record<string, unknown>) => void) | null): void {
@@ -689,6 +702,8 @@ export class ProcessSupervisor {
       started: new AsyncEvent(),
       waiters: new Set(),
       wait_timeouts: 0,
+      wait_timed_out_ms: 0,
+      wait_timed_out_count: 0,
       saveChain: Promise.resolve(),
       handed_off: false,
       release_requested: false,
@@ -1012,12 +1027,44 @@ export class ProcessSupervisor {
           error_msg: WAIT_BUDGET_EXCEEDED_MESSAGE,
         };
       }
+      const waitStartedAt = Date.now();
       reason = await this.waitRecord(record, waitMs, cancellationToken);
-      if (reason === "yield_timeout" && record.notify === "on_exit") {
-        record.wait_timeouts += 1;
+      if (reason === "yield_timeout") {
+        // How long this call really blocked, for either lane (see LONG_WAIT_MS).
+        record.wait_timed_out_ms += Date.now() - waitStartedAt;
+        record.wait_timed_out_count += 1;
+        if (record.notify === "on_exit") {
+          record.wait_timeouts += 1;
+        }
       }
     }
     return await this.buildResult("task_control", record, reason, maxOutputChars, cursor);
+  }
+
+  // This session's running tasks whose timed-out waits have passed the long-wait threshold,
+  // longest first. A finished task is never listed, and a wait that returned because the task
+  // finished or was released does not count. Observation only: what a wait returns is decided
+  // elsewhere and does not depend on anything here.
+  longWaitingTasks(
+    sessionId: string,
+  ): Array<{ task_id: string; waited_ms: number; timed_out_waits: number; command: string }> {
+    const out: Array<{ task_id: string; waited_ms: number; timed_out_waits: number; command: string }> = [];
+    for (const record of this.processes.values()) {
+      if (record.session_id !== sessionId || TERMINAL_STATES.has(record.status)) continue;
+      if (record.wait_timed_out_ms < this.longWaitMs) continue;
+      out.push({
+        task_id: record.task_id,
+        waited_ms: record.wait_timed_out_ms,
+        timed_out_waits: record.wait_timed_out_count,
+        command: record.command
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .join(" ")
+          .slice(0, 120),
+      });
+    }
+    return out.sort((a, b) => b.waited_ms - a.waited_ms);
   }
 
   async monitorTasks(
@@ -1567,11 +1614,12 @@ export class ShellTools {
   readonly supervisor: ProcessSupervisor;
   readonly outputStore: ToolOutputStore;
 
-  constructor(outputStore?: ToolOutputStore | null) {
+  constructor(outputStore?: ToolOutputStore | null, options?: { longWaitMs?: number }) {
     const resolvedOutputStore = outputStore ?? new ToolOutputStore();
     this.pool = new ShellSessionPool();
     this.supervisor = new ProcessSupervisor({
       journal: new TaskJournal(resolvedOutputStore.sessionRoot),
+      longWaitMs: options?.longWaitMs,
     });
     this.outputStore = resolvedOutputStore;
   }

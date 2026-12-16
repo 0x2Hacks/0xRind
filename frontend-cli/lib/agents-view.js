@@ -4,7 +4,7 @@ import { textWidth, truncateToWidth, wrapTextWithAnsi, middleClipCells } from ".
 import { insertCursorMarker } from "./tui/cursor.js";
 import { CURSOR_MARKER } from "./tui/frame.js";
 import { prepareComposerFrame } from "./composer-terminal.js";
-import { statusMeta, single, clean, selectable, memberState, entryTask } from "./agents-model.js";
+import { statusMeta, single, clean, selectable, memberState, entryTask, waitLabel } from "./agents-model.js";
 import { detailLines } from "./agents-detail.js";
 import { helpGroups, hintsFor, formatHints } from "./agents-keys.js";
 
@@ -24,6 +24,11 @@ export function shortPath(value, width, home = HOME, platform = process.platform
 }
 const toned = (status, text) => (paint[statusMeta(status).tone] || paint.dim)(text);
 const glyph = status => toned(status, statusMeta(status).glyph);
+// A Working row whose conversation is held in a wait loop: ◔ in place of ●, and "Waiting"
+// with how long, in place of the word. The status itself is unchanged; only the drawing differs.
+const WAIT_GLYPH = "◔";
+const waiting = row => Boolean(row.longWait) && row.status === "Working";
+const waitWord = row => paint.notice("Waiting " + waitLabel(row.longWait.waited_ms));
 
 // Pads or truncates to exactly `width` cells, keeping a cursor marker in place.
 export function fitLine(text, width) {
@@ -66,7 +71,7 @@ function windowFor(view, key, rows, selectedId, height) {
 function rightColumns(row, width) {
   if (row.kind === "section") return "";
   if (["member", "session"].includes(row.kind) && row.status) {
-    const word = width >= 52 ? toned(row.status, row.status.padEnd(11)) : "";
+    const word = width >= 52 ? (waiting(row) ? waitWord(row) : toned(row.status, row.status.padEnd(11))) : "";
     const time = width >= 40 && row.kind === "session" ? paint.dim((row.time || "").padStart(4)) : width >= 40 ? "    " : "";
     return [word, time].filter(Boolean).join(" ");
   }
@@ -74,7 +79,9 @@ function rightColumns(row, width) {
   if (row.kind === "team" && row.summary) return row.summary.needs ? paint.warning("! " + row.summary.needs) : row.summary.working ? paint.accent("● " + row.summary.working) : "";
   if (row.kind === "inbox" && row.badge) return paint.warning(String(row.badge));
   if (row.kind === "background" && row.badge) return paint.accent("● " + row.badge);
-  if (row.kind === "live") return paint.dim(truncateToWidth(row.context || "", 24, "…") + " · " + (row.time || "").padStart(3));
+  if (row.kind === "live") return waiting(row)
+    ? waitWord(row) + paint.dim(" · " + truncateToWidth(row.context || "", 12, "…") + " · " + (row.time || "").padStart(3))
+    : paint.dim(truncateToWidth(row.context || "", 24, "…") + " · " + (row.time || "").padStart(3));
   if (row.kind === "service") return (row.stale ? paint.warning : paint.dim)(row.note);
   if (row.context) return paint.dim(row.context);
   return "";
@@ -85,13 +92,13 @@ function leadIcon(row) {
   if (row.reworked) return paint.warning("↺");
   if (row.kind === "approval") return glyph(row.status);
   if (row.kind === "notice") return paint.notice("◆");
-  if (row.kind === "member" || row.kind === "session" || row.kind === "task" || row.kind === "run") return glyph(row.status);
+  if (row.kind === "member" || row.kind === "session" || row.kind === "task" || row.kind === "run") return waiting(row) ? paint.notice(WAIT_GLYPH) : glyph(row.status);
   if (["add-member", "new-session", "assign", "new-team"].includes(row.kind)) return paint.accent("+");
   if (row.kind === "more") return paint.dim("…");
   if (row.kind === "manager") return paint.notice("◆");
   if (row.kind === "independent") return paint.path("◇");
   if (row.kind === "background") return row.badge ? paint.accent("●") : paint.dim("○");
-  if (row.kind === "live") return glyph(row.status);
+  if (row.kind === "live") return waiting(row) ? paint.notice(WAIT_GLYPH) : glyph(row.status);
   if (row.kind === "service") return row.up ? paint.success("●") : paint.dim("·");
   if (row.kind === "team" || row.kind === "inbox") return row.status ? glyph(row.status) : paint.dim("○");
   return " ";
@@ -100,6 +107,7 @@ function leadIcon(row) {
 function memberChip(row, compact) {
   const { tone, label } = memberState(row.status, row.open);
   const tasks = !compact && row.tasks ? paint.dim(" · " + row.tasks + (row.tasks === 1 ? " task" : " tasks")) : "";
+  if (waiting(row)) return paint.notice(WAIT_GLYPH + (compact ? "" : " Waiting " + waitLabel(row.longWait.waited_ms))) + tasks;
   if (tone === "Idle") return compact ? "" : paint.dim(label) + tasks;
   return toned(tone, statusMeta(tone).glyph + (compact ? "" : " " + label)) + tasks;
 }
@@ -126,8 +134,8 @@ function treeLine(row, width, nameColumn) {
     left = guide + name + role;
     right = memberChip(row, compact);
   } else if (row.kind === "session") {
-    left = guide + glyph(row.status) + " " + (row.back ? paint.accent("↩ ") : "") + single(row.title);
-    right = compact ? paint.dim(row.time || "") : toned(row.status, row.status) + " " + paint.dim((row.time || "").padStart(5));
+    left = guide + (waiting(row) ? paint.notice(WAIT_GLYPH) : glyph(row.status)) + " " + (row.back ? paint.accent("↩ ") : "") + single(row.title);
+    right = compact ? paint.dim(row.time || "") : waiting(row) ? waitWord(row) + " " + paint.dim((row.time || "").padStart(5)) : toned(row.status, row.status) + " " + paint.dim((row.time || "").padStart(5));
   } else left = guide + paint.dim(single(row.title));
   const room = width - (right ? Math.max(RIGHT, textWidth(right)) + 1 : 0);
   if (room < 8) return fitLine(left, width);

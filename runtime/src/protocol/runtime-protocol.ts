@@ -252,6 +252,9 @@ export const OBSERVE_EVENTS: ReadonlySet<string> = new Set([
   "user_question_requested",
   "user_question_answered",
   "background_wait_changed",
+  // A member stuck in a wait loop is the one session nobody has open: the team page reads it
+  // off the session list, so it must pass the gate like the background wait does.
+  "long_wait_changed",
   "folder_defaults_changed",
   "wait_released",
   "session_discarded",

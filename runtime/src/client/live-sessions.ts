@@ -6,6 +6,15 @@ export interface LiveBackgroundState {
   startedAt: string;
 }
 
+// A task the running turn is held on past the long-wait threshold, as the Runtime reports it.
+// Observation only: it says what is happening, not that anything will be done about it.
+export interface LiveLongWaitState {
+  task_id: string;
+  waited_ms: number;
+  timed_out_waits: number;
+  command: string;
+}
+
 export interface LiveSessionEntry {
   id: string;
   workspace: string;
@@ -20,6 +29,7 @@ export interface LiveSessionEntry {
   reasoningEffort?: string;
   selectionSource?: Record<string, unknown>;
   connectionReady?: boolean;
+  longWait?: LiveLongWaitState[] | null;
 }
 
 type InternalLiveSession = Omit<LiveSessionEntry, "watchers">;
@@ -150,6 +160,7 @@ export function createLiveSessions<TViewer = unknown>({
         if (item.turn === "idle" && !item.background) continue;
         item.turn = "idle";
         item.background = null;
+        item.longWait = null;
         item.updatedAt = new Date(now()).toISOString();
         any = true;
       }
@@ -160,6 +171,8 @@ export function createLiveSessions<TViewer = unknown>({
       if (!item || (item.turn === "idle" && (!clearBackground || !item.background))) return;
       item.turn = "idle";
       if (clearBackground) item.background = null;
+      // No turn, no wait: the label never outlives the turn it describes.
+      item.longWait = null;
       item.updatedAt = new Date(now()).toISOString();
       changed();
     },
@@ -217,6 +230,18 @@ export function createLiveSessions<TViewer = unknown>({
         changed();
         return;
       }
+      if (id && message?.event?.type === "long_wait_changed") {
+        // Only a running turn can be waiting; anything else is a report that arrived late.
+        const item = sessions.get(id);
+        if (!item || item.turn !== "running") return;
+        const waits = Array.isArray(message.event.long_wait) ? message.event.long_wait : [];
+        const longWait = waits.length > 0 ? waits : null;
+        if (JSON.stringify(item.longWait ?? null) === JSON.stringify(longWait)) return;
+        item.longWait = longWait;
+        // Not updatedAt: this says nothing about when the conversation last did anything.
+        changed();
+        return;
+      }
       const eventType = String(message?.event?.type || "");
       const turn: LiveTurnState | undefined =
         TURN_EVENTS[eventType] ||
@@ -236,6 +261,7 @@ export function createLiveSessions<TViewer = unknown>({
       const at = new Date(now()).toISOString();
       if (turn === "running" && item.turn === "idle") item.startedAt = at;
       item.turn = turn;
+      if (turn !== "running") item.longWait = null;
       if (hasBackground) item.background = background;
       item.updatedAt = at;
       changed();

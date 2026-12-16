@@ -33,7 +33,7 @@ const NAVIGATION = [
 
 // What each status glyph means, for the ? overlay. Only "!" asks for you.
 const STATUS_LEGEND = [
-  ["!", "Needs you"], ["●", "Working"], ["↻", "Running a job; resumes by itself"], ["⋯", "Delegated to its members"],
+  ["!", "Needs you"], ["●", "Working"], ["◔", "Waiting on a task; resumes by itself"], ["↻", "Running a job; resumes by itself"], ["⋯", "Delegated to its members"],
   ["◦", "Queued"], ["?", "Unconfirmed: check it stopped"], ["○", "Open on a screen"], ["·", "Idle"],
 ];
 

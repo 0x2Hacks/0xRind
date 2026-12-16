@@ -80,6 +80,15 @@ export class ExecutionCoordinator {
   private readonly scopes = new Map<string, RequestScope>();
   private readonly taskEvents = new Map<string, Record<string, unknown>>();
   private readonly taskResyncSessions = new Set<string>();
+  // Long waits (SessionExecution.longWaiting) that each session was last told about, as the
+  // JSON of the last report that reached the session list; absent while nothing was reported.
+  private readonly longWaitPublished = new Map<string, string>();
+  // Sessions whose long wait was cleared because the turn moved on to other work or ended.
+  // It stays off until the session's next task_control wait.
+  private readonly longWaitSetAside = new Set<string>();
+  // The task_control calls each session has requested and not yet answered, by tool call id:
+  // true for a wait. Only a wait says anything about a long wait.
+  private readonly taskControlCalls = new Map<string, Map<string, boolean>>();
   private taskEventPump: Promise<void> | null = null;
   private readonly taskNotifications: TaskNotifications;
   private readonly eventSinks: EventSink[] = [];
@@ -296,6 +305,108 @@ export class ExecutionCoordinator {
     if (pendingNotification(snapshot)) {
       this.scheduleContinuation(sessionId);
     }
+    // A task that ended takes its long wait with it; nothing else about a task changes one.
+    if (this.hasLongWaitState(sessionId)) {
+      this.publishLongWait(sessionId);
+    }
+  }
+
+  // Whether a session's long wait was reported, or a report of it is on its way.
+  private hasLongWaitState(sessionId: string): boolean {
+    return (
+      this.longWaitPublished.has(sessionId) ||
+      this.taskEvents.has(`${sessionId}:long_wait_changed`)
+    );
+  }
+
+  // The tasks a session's running turn is held on past the long-wait threshold. Observation
+  // only: the model is never told, no wait is shortened or refused, and nothing is persisted.
+  longWaiting(sessionId: string): Array<Record<string, unknown>> {
+    if (this.closed || this.longWaitSetAside.has(sessionId)) return [];
+    return this.shellTools.supervisor.longWaitingTasks(sessionId) as Array<Record<string, unknown>>;
+  }
+
+  // Emits long_wait_changed when a session's long waits change: when the threshold is crossed,
+  // after each later timed-out wait, and when they clear. Below the threshold this never emits.
+  private publishLongWait(sessionId: string): void {
+    if (this.closed) return;
+    const key = `${sessionId}:long_wait_changed`;
+    const shown = this.longWaitPublished.get(sessionId);
+    const onItsWay = this.taskEvents.has(key);
+    const longWait = this.longWaiting(sessionId);
+    // Nothing shown, nothing on its way and nothing to show: stay silent, as the Runtime
+    // always did below the threshold.
+    if (longWait.length === 0 && shown === undefined && !onItsWay) return;
+    const fingerprint = JSON.stringify(longWait);
+    // One report per session is queued at a time, so a new one replaces the old: the session
+    // list is never told a state that was already over when it left.
+    if (shown === fingerprint && !onItsWay) return;
+    this.queueTaskEvent(key, {
+      type: "long_wait_changed",
+      session_id: sessionId,
+      turn_id: "",
+      long_wait: longWait,
+    });
+  }
+
+  private forgetLongWait(sessionId: string): void {
+    this.longWaitPublished.delete(sessionId);
+    this.longWaitSetAside.delete(sessionId);
+    this.taskControlCalls.delete(sessionId);
+  }
+
+  // Keeps a session's published long wait truthful. A task_control wait is the one thing that
+  // waits: it lifts the label when it is requested, since the turn waits from then until its
+  // result, and its result is when the waits are recomputed. list, read and cancel change
+  // nothing. Any other tool call means the turn moved on to other work, and a turn that ends
+  // has stopped waiting: both put the label aside until the session's next wait. A session
+  // with nothing published is left alone, so a turn below the threshold emits nothing.
+  private trackLongWait(sessionId: string, eventType: string, event: Record<string, unknown>): void {
+    const toolName = String(event.tool_name || "");
+    const callId = String(event.tool_call_id || "");
+    if (eventType === "tool_requested") {
+      if (toolName !== "task_control") {
+        this.setAsideLongWait(sessionId);
+        return;
+      }
+      const args = event.arguments;
+      const isWait =
+        Boolean(args) &&
+        typeof args === "object" &&
+        String((args as Record<string, unknown>).action || "") === "wait";
+      let calls = this.taskControlCalls.get(sessionId);
+      if (!calls) this.taskControlCalls.set(sessionId, (calls = new Map<string, boolean>()));
+      calls.set(callId, isWait);
+      if (isWait && this.longWaitSetAside.delete(sessionId)) this.publishLongWait(sessionId);
+      return;
+    }
+    if (eventType === "tool_result") {
+      if (toolName !== "task_control") {
+        this.setAsideLongWait(sessionId);
+        return;
+      }
+      const calls = this.taskControlCalls.get(sessionId);
+      const isWait = calls?.get(callId);
+      calls?.delete(callId);
+      // A call this process never saw requested is taken for a wait, so a missed event never
+      // hides a long wait.
+      if (isWait === false) return;
+      this.longWaitSetAside.delete(sessionId);
+      this.publishLongWait(sessionId);
+      return;
+    }
+    if (eventType === "turn_completed" || eventType === "turn_failed" || eventType === "turn_cancelled") {
+      this.taskControlCalls.delete(sessionId);
+      this.setAsideLongWait(sessionId);
+    } else if (eventType === "tool_call_started" && toolName !== "task_control") {
+      this.setAsideLongWait(sessionId);
+    }
+  }
+
+  private setAsideLongWait(sessionId: string): void {
+    if (!this.hasLongWaitState(sessionId)) return;
+    this.longWaitSetAside.add(sessionId);
+    this.publishLongWait(sessionId);
   }
 
   async backgroundWait(
@@ -391,6 +502,12 @@ export class ExecutionCoordinator {
           await this.emitToEventSinks(event);
           if (event.type === "task_updated") {
             this.refreshBackgroundWait(sessionId);
+          } else if (event.type === "long_wait_changed") {
+            // Counted once delivered, not once queued: a report dropped on the way (see
+            // queueTaskEvent) is then sent again by the resync below.
+            const waits = Array.isArray(event.long_wait) ? event.long_wait : [];
+            if (waits.length > 0) this.longWaitPublished.set(sessionId, JSON.stringify(waits));
+            else this.longWaitPublished.delete(sessionId);
           }
         } else {
           const sessionId = this.taskResyncSessions.values().next().value!;
@@ -406,6 +523,8 @@ export class ExecutionCoordinator {
             });
           }
           this.refreshBackgroundWait(sessionId);
+          // Says nothing unless the session list was told a long wait that is no longer true.
+          this.publishLongWait(sessionId);
         }
       }
     } finally {
@@ -684,6 +803,7 @@ export class ExecutionCoordinator {
       current.operation = String(event.operation || "");
       this.live.set(sessionId, current);
     }
+    this.trackLongWait(sessionId, eventType, event);
     if (eventType === "assistant_delta") {
       current.assistant_text = appendBoundedLiveText(
         String(current.assistant_text || ""),
@@ -1343,6 +1463,7 @@ export class ExecutionCoordinator {
       if (this.active.get(sessionId) === execution) {
         this.active.delete(sessionId);
         this.live.delete(sessionId);
+        this.forgetLongWait(sessionId);
         released = execution;
       }
     });
@@ -1379,6 +1500,7 @@ export class ExecutionCoordinator {
         this.interrupt(clean, "Execution released");
         this.active.delete(clean);
         this.live.delete(clean);
+        this.forgetLongWait(clean);
         released = execution;
       }
     });

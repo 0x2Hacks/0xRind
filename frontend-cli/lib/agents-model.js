@@ -42,6 +42,24 @@ export function jobSummary(background) {
   return first ? first + (more > 0 ? " +" + more : "") : background.count + (background.count === 1 ? " job" : " jobs");
 }
 
+// The task a running turn is held on by timed-out waits, as the shared Runtime reports it:
+// nothing until its waits add up to the Runtime's own threshold (an hour), then the longest
+// first. Observation only: the conversation stays Working, and nothing here acts on it.
+export function longWaitOf(snapshot, runtimeSessionId) {
+  const live = (snapshot.live || []).find(item => item.id === runtimeSessionId);
+  if (live?.turn !== "running" || !Array.isArray(live.longWait)) return null;
+  return live.longWait[0] || null;
+}
+// "1h03" for how long a turn has waited, in whole minutes as the Runtime last reported them.
+export function waitLabel(waitedMs) {
+  const minutes = Math.max(0, Math.floor(Number(waitedMs) / 60000)) || 0;
+  const hours = Math.floor(minutes / 60);
+  return hours ? hours + "h" + String(minutes % 60).padStart(2, "0") : minutes + "m";
+}
+// A row shows a long wait only as what its Working conversation is doing; any other
+// status is more urgent and is shown as before.
+const waitingOn = session => (session.status === "Working" ? session.longWait || null : null);
+
 const TASK_STATUS = { running: "Working", queued: "Queued", blocked: "Needs input", needs_attention: "Needs input", done: "Done", cancelled: "Cancelled" };
 export const entryTask = task => !task.parentTaskId && (!task.createdBy || ["user", "manager"].includes(task.createdBy));
 export const needsUser = task => entryTask(task) && (task.status === "needs_attention" || (task.status === "blocked" && task.blockedOn?.responder === "user"));
@@ -106,12 +124,18 @@ export function teamSessions(snapshot, teamId, history = []) {
     sessions.set(live.runtimeSessionId, { id: live.runtimeSessionId, agentId: live.agentId, teamId, title: saved?.title || liveTitle(snapshot, live.runtimeSessionId) || live.runtimeSessionId,
       updatedAt: later(saved?.updatedAt, live.lastActivity), status: live.status || "Idle", ...(live.taskId ? { taskId: live.taskId } : {}) });
   }
+  // The Runtime's report of a long wait, on the conversations that have one and nowhere else.
+  for (const session of sessions.values()) {
+    const longWait = longWaitOf(snapshot, session.id);
+    if (longWait) session.longWait = longWait;
+  }
   return [...sessions.values()];
 }
 
 function sessionRow(session, depth, now) {
+  const longWait = waitingOn(session);
   return { id: "s:" + session.id, kind: "session", depth, title: session.title, status: session.status, time: relativeTime(session.updatedAt, now),
-    agentId: session.agentId, teamId: session.teamId, sessionId: session.id, taskId: session.taskId };
+    agentId: session.agentId, teamId: session.teamId, sessionId: session.id, taskId: session.taskId, ...(longWait ? { longWait } : {}) };
 }
 
 export function organizationRows(snapshot, teamId, sessions, { collapsed = new Set(), query = "", filter = "All", sessionLimit = 3, now = Date.now() } = {}) {
@@ -167,10 +191,12 @@ export function organizationRows(snapshot, teamId, sessions, { collapsed = new S
     const childRows = directReports.flatMap(child => branch(child, depth + 1));
     if (narrowed && !self && !shownSessions.length && !childRows.length) return [];
     const open = narrowed || !collapsed.has(member.agentId);
+    // The longest wait among this member's conversations.
+    const longWait = own.map(waitingOn).filter(Boolean).sort((a, b) => b.waited_ms - a.waited_ms)[0];
     const row = { id: "m:" + member.agentId, kind: "member", depth, title: single(agent?.name) || "Missing member", role: role === "Member" ? "" : role, status: member.status || "Idle", ownStatus: member.status || "Idle",
       agentId: member.agentId, teamId, leader: role === "Leader", sessionCount: own.length,
       tasks: openTaskCountByAgent.get(member.agentId) || 0, open: own.filter(s => s.status !== "Idle").length, reportCount: directReports.length,
-      expandable: own.length > 0 || directReports.length > 0, expanded: open };
+      expandable: own.length > 0 || directReports.length > 0, expanded: open, ...(longWait && (member.status || "Idle") === "Working" ? { longWait } : {}) };
     if (!open) return [{ ...row, status: branchStatus(member.agentId) || row.status, hidden: own.length + descendants(member.agentId) }];
     const limit = narrowed ? Infinity : sessionLimit;
     const children = shownSessions.slice(0, limit).map(session => sessionRow(session, depth + 1, now));
@@ -260,10 +286,24 @@ export function managerRows(history = [], { query = "", now = Date.now(), live =
       status: liveById(live, entry.runtimeSessionId, sessions), time: relativeTime(entry.updatedAt, now), sessionId: entry.runtimeSessionId, manager: true }))];
 }
 
+// A member counted as Working that is doing nothing but waiting: every running turn it has
+// is a long wait, and none of its runs is starting a turn the Runtime has not reported yet.
+function onlyWaiting(snapshot, member) {
+  const live = snapshot.live || [];
+  const sessions = snapshot.sessions.filter(s => s.teamId === member.teamId && s.agentId === member.agentId && s.runtimeSessionId);
+  const running = sessions.filter(s => live.find(item => item.id === s.runtimeSessionId)?.turn === "running");
+  if (!running.length) return false;
+  const reported = new Set(running.map(s => s.id));
+  const starting = (snapshot.runs || []).some(run => ["starting", "running"].includes(run.status) && sessions.some(s => s.id === run.sessionId) && !reported.has(run.sessionId));
+  return !starting && running.every(s => Boolean(longWaitOf(snapshot, s.runtimeSessionId)));
+}
+
 export function teamSummary(snapshot, teamId, inbox = inboxItems(snapshot)) {
   const members = snapshot.memberships.filter(m => m.teamId === teamId);
   const tasks = snapshot.tasks.filter(t => t.teamId === teamId && entryTask(t));
-  return { members: members.length, working: members.filter(m => m.status === "Working").length, needs: inbox.filter(item => item.teamId === teamId).length,
+  // A member that is only waiting is left out of the working count: nothing is moving for it.
+  const waiting = members.filter(m => m.status === "Working" && onlyWaiting(snapshot, m)).length;
+  return { members: members.length, working: members.filter(m => m.status === "Working").length - waiting, waiting, needs: inbox.filter(item => item.teamId === teamId).length,
     queued: tasks.filter(t => t.status === "queued").length, delivered: tasks.filter(t => t.status === "done").length };
 }
 
@@ -527,10 +567,11 @@ export function backgroundRows(snapshot, service, { now = Date.now() } = {}) {
   const row = ({ id, session, item, run, status, startedAt, job }) => {
     const task = run?.taskId && snapshot.tasks.find(t => t.id === run.taskId);
     const doing = task ? "Task: " + single(task.brief) : single(item?.title) || "Conversation";
+    const longWait = item && status === "Working" ? longWaitOf(snapshot, item.id) : null;
     return { id, kind: "live", title: session ? name(session.agentId) : folder(item?.workspace), status,
       context: session ? teamName(session.teamId) || "" : "Independent", note: [doing, job ? jobSummary(job) : ""].filter(Boolean).join(" · "),
       time: relativeTime(startedAt, now), taskId: task?.id, runId: run?.id, agentId: session?.agentId, teamId: session?.teamId,
-      sessionId: item?.id || session?.runtimeSessionId, workspace: item?.workspace };
+      sessionId: item?.id || session?.runtimeSessionId, workspace: item?.workspace, ...(longWait ? { longWait } : {}) };
   };
   const activeRunOf = session => session && snapshot.runs.find(r => r.sessionId === session.id && ["starting", "running"].includes(r.status));
   for (const item of snapshot.live || []) {

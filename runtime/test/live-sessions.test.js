@@ -54,6 +54,8 @@ test("every event createLiveSessions reacts to is an observer event, and content
     "turn_cancelled",
     "user_question_requested",
     "background_wait_changed",
+    // The session nobody has open is exactly the one whose long wait has to reach the list.
+    "long_wait_changed",
     "session_renamed",
     "session_settings_changed",
   ];
@@ -79,4 +81,52 @@ test("every event createLiveSessions reacts to is an observer event, and content
   assert.equal(isObserveEvent({ type: "tool_result" }), false);
   assert.equal(isObserveEvent(undefined), false);
   assert.equal(isObserveEvent({}), false);
+});
+
+test("createLiveSessions carries a long wait from long_wait_changed, for exactly as long as the turn is waiting", () => {
+  const published = [];
+  const live = createLiveSessions({
+    onChange: sessions => published.push(sessions),
+    now: () => Date.parse("2026-12-16T10:00:00Z"),
+    schedule: fn => fn(),
+  });
+  const push = event => live.event({ session_id: SESSION, turn_id: "turn-1", event });
+  const entry = () => live.list().find(item => item.id === SESSION);
+  const waited = timedOutWaits => [{ task_id: "task_0123456789abcdef0123456789abcdef", waited_ms: timedOutWaits * 300000, timed_out_waits: timedOutWaits, command: "python3 wait_gate.py" }];
+
+  push({ type: "turn_started" });
+  // Below the threshold the Runtime sends nothing, and the entry is what it always was.
+  assert.equal(Object.hasOwn(entry(), "longWait"), false);
+
+  push({ type: "long_wait_changed", long_wait: waited(12) });
+  assert.deepEqual(entry().longWait, waited(12));
+  assert.equal(live.turn(SESSION), "running", "a long wait is still a running turn");
+  assert.equal(entry().updatedAt, "2026-12-16T10:00:00.000Z", "it says nothing about when the conversation last did anything");
+
+  // The same report again publishes nothing; the next hop does.
+  const publications = published.length;
+  push({ type: "long_wait_changed", long_wait: waited(12) });
+  assert.equal(published.length, publications);
+  push({ type: "long_wait_changed", long_wait: waited(13) });
+  assert.equal(published.length, publications + 1);
+  assert.equal(entry().longWait[0].timed_out_waits, 13);
+
+  // An empty report clears it.
+  push({ type: "long_wait_changed", long_wait: [] });
+  assert.equal(entry().longWait, null);
+
+  // The turn ending clears it even when the Runtime had no chance to report first.
+  push({ type: "long_wait_changed", long_wait: waited(13) });
+  push({ type: "turn_completed", background_wait: { count: 0, commands: [] } });
+  assert.equal(entry().longWait, null);
+  push({ type: "turn_started" });
+  push({ type: "long_wait_changed", long_wait: waited(13) });
+  assert.deepEqual(entry().longWait, waited(13));
+  live.settle(SESSION);
+  assert.equal(entry().longWait, null, "settle ends the turn, and with it the wait");
+
+  // A malformed report never reaches the table.
+  push({ type: "turn_started" });
+  push({ type: "long_wait_changed" });
+  assert.equal(Object.hasOwn(entry(), "longWait") && entry().longWait !== null, false);
 });

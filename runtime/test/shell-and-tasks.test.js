@@ -688,3 +688,118 @@ test("task_control wait: wait_ms up to 5 minutes, releaseWait interrupts a long 
     assert.ok(taskId, "every scenario must own a real task");
   }
 });
+
+test("long wait is observation only: timed-out waits add up per task for either lane and are reported once past the threshold, while what a wait returns and what is saved do not change", async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-long-wait-"));
+  const sessionsDir = path.join(tmp, "sessions");
+  const workspace = path.join(tmp, "workspace");
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  // A 1.5 s threshold, so real 1 s waits cross it on the second hop.
+  const shellTools = new ShellTools(new ToolOutputStore(sessionsDir), { longWaitMs: 1500 });
+  // Every call takes the registry path that ToolExecutor.executeAsync uses for real tool calls.
+  const registry = new DefaultToolRegistry(buildShellToolSpecs(shellTools, workspace));
+  t.after(async () => {
+    await shellTools.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  // Named so that nothing about this test's own paths can match what assertNoObservation forbids.
+  const sessionId = "20261216_040600_0a1b2c3d";
+  const state = shellTools.pool.getState(sessionId, workspace);
+  const control = (action, taskId, waitMs) =>
+    registry.callAsync("task_control", {
+      action,
+      task_id: taskId,
+      ...(waitMs === undefined ? {} : { wait_ms: waitMs }),
+      _session_id: sessionId,
+    });
+  const timedWait = async (taskId, waitMs = 1000) => {
+    const startedAt = Date.now();
+    const res = JSON.parse(await control("wait", taskId, waitMs));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.data.status, "running");
+    assert.equal(res.data.return_reason, "yield_timeout");
+    assert.ok(Date.now() - startedAt >= waitMs - 150, `a timed-out wait still blocks for wait_ms (took ${Date.now() - startedAt}ms)`);
+    return res;
+  };
+  // A real process that keeps running until its own signal file appears.
+  const startHeldTask = async label => {
+    const signalFile = path.join(tmp, `${label}-done.txt`);
+    const script = path.join(tmp, `${label}.mjs`);
+    await writeFile(
+      script,
+      [
+        'import { existsSync } from "node:fs";',
+        `const doneFile = ${JSON.stringify(signalFile)};`,
+        "const timer = setInterval(() => {",
+        "  if (existsSync(doneFile)) {",
+        "    clearInterval(timer);",
+        "    process.exit(0);",
+        "  }",
+        "}, 25);",
+      ].join("\n"),
+      "utf8",
+    );
+    const started = JSON.parse(
+      await shellTools.bash(nodeScriptCommand(state.shell_backend, script), workspace, 0, null, label.endsWith("manual") ? "manual" : "on_exit", {
+        _session_id: sessionId, _workspace_root: workspace, _idempotency_key: `call_${label}`,
+      }),
+    );
+    assert.equal(started.ok, true, JSON.stringify(started));
+    assert.equal(started.data.handoff, true);
+    return { taskId: started.data.task_id, signalFile };
+  };
+  const longWaits = () => shellTools.supervisor.longWaitingTasks(sessionId);
+  // Nothing about the observation may leak into what the model reads back.
+  const assertNoObservation = res => assert.doesNotMatch(JSON.stringify(res), /wait_timed_out|timed_out_waits|waited_ms|long_wait|wait_timeouts/);
+
+  const manual = await startHeldTask("lw-manual");
+  const onExit = await startHeldTask("lw-exit");
+  assert.deepEqual(longWaits(), []);
+
+  // Below the threshold: one timed-out wait on each lane reports nothing.
+  assertNoObservation(await timedWait(manual.taskId));
+  assertNoObservation(await timedWait(onExit.taskId));
+  assert.deepEqual(longWaits(), []);
+
+  // A released wait is not time spent waiting: it adds nothing, to either lane.
+  const pending = control("wait", onExit.taskId, 60000);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(shellTools.supervisor.releaseWait(sessionId, onExit.taskId), true);
+  assert.equal(JSON.parse(await pending).data.return_reason, "released");
+  assert.deepEqual(longWaits(), []);
+
+  // Crossing the threshold on the second timed-out wait; both lanes count.
+  assertNoObservation(await timedWait(manual.taskId));
+  assertNoObservation(await timedWait(onExit.taskId));
+  const listed = longWaits();
+  assert.deepEqual(listed.map(item => item.task_id).sort(), [manual.taskId, onExit.taskId].sort());
+  for (const item of listed) {
+    assert.deepEqual(Object.keys(item).sort(), ["command", "task_id", "timed_out_waits", "waited_ms"]);
+    assert.equal(item.timed_out_waits, 2);
+    assert.ok(item.waited_ms >= 1500 && item.waited_ms < 3500, `two 1 s waits should add up to about 2 s (got ${item.waited_ms}ms)`);
+    assert.match(item.command, /lw-(manual|exit)\.mjs"$/);
+  }
+
+  // The on_exit budget is exactly what it was: the third timed-out wait is still refused.
+  const refused = JSON.parse(await control("wait", onExit.taskId, 5000));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error_type, "WaitBudgetExceeded");
+  assertNoObservation(refused);
+  assert.equal(longWaits().find(item => item.task_id === onExit.taskId).timed_out_waits, 2, "a refused wait is not a wait");
+
+  // A wait that returns because the task finished is not a timeout either, and a finished task is never listed.
+  await writeFile(manual.signalFile, "done", "utf8");
+  const finished = JSON.parse(await control("wait", manual.taskId, 10000));
+  assert.equal(finished.data.return_reason, "finished");
+  assertNoObservation(finished);
+  assert.deepEqual(longWaits().map(item => item.task_id), [onExit.taskId]);
+  await writeFile(onExit.signalFile, "done", "utf8");
+
+  // Nothing was written down: the journal knows tasks, not how long anyone waited for them.
+  const journalPath = path.join(sessionsDir, sessionId, "tasks.jsonl");
+  assert.equal(existsSync(journalPath), true, "the tasks are journalled as before");
+  assert.doesNotMatch(await readFile(journalPath, "utf8"), /wait_timed_out|timed_out_waits|waited_ms|long_wait/);
+});

@@ -2,13 +2,19 @@
 // renderPanel draws (see agents-panel.js): the most important facts first, at
 // most one callout, and no prose about keys (the footer lists them).
 import { paint } from "./theme.js";
-import { clean, single, statusMeta, roleOf, needsUser, taskStatus, memberState, sessionSelection, jobSummary, unreviewed } from "./agents-model.js";
+import { clean, single, statusMeta, roleOf, needsUser, taskStatus, memberState, sessionSelection, jobSummary, unreviewed, waitLabel } from "./agents-model.js";
 import { renderPanel } from "./agents-panel.js";
 import { cap, fileSize, formatInline, formatReportLines } from "./agents-report.js";
 
 const toned = (status, text) => (paint[statusMeta(status).tone] || paint.dim)(statusMeta(status).glyph + " " + text);
 const stateLine = (status, time) => toned(status, status) + (time ? paint.dim(" · " + time) : "");
 const byId = (items, id) => items.find(item => item.id === id);
+// A conversation held in a wait loop: what the state line says, the fact under it, and the
+// one thing worth knowing. Reported, not acted on: stepping in is the person's call.
+const WAIT_GLYPH = "◔";
+const waitState = longWait => paint.notice(WAIT_GLYPH + " Waiting " + waitLabel(longWait.waited_ms));
+const waitFact = longWait => ({ label: "Waiting", value: [single(longWait.command), paint.dim("after " + longWait.timed_out_waits + " timed-out wait" + (longWait.timed_out_waits === 1 ? "" : "s"))], lines: 2 });
+const WAIT_NOTE = "Rind only reports this and does not step in. Join the conversation to watch or step in.";
 
 const SESSION_SOURCES = { session: "this conversation", folder: "folder default", main_repository: "main repository", settings: "settings.json" };
 const FOLDER_SOURCES = { folder: "this folder", main_repository: "main repository", settings: "settings.json" };
@@ -68,19 +74,22 @@ export function detailFor(view, row) {
       const role = row.leader ? ["Leader", single(membership?.position)].filter(Boolean).join(" · ") : roleOf(snapshot, row.teamId, row.agentId);
       const { tone, label } = memberState(row.ownStatus || row.status, row.open);
       const model = folderRunsOn(view.folderDefaults?.[agent?.canonicalWorkspace], "Runs on");
+      const longWait = tone === "Working" ? row.longWait : null;
       return {
         title: row.title, context: [role, parent ? "reports to " + single(parent.name) : row.leader ? "reports to you" : ""],
-        state: toned(tone, label),
+        state: longWait ? waitState(longWait) : toned(tone, label),
         callout: first(current && needsUser(current) && current.blockedOn && { text: "! Needs your answer · " + single(current.blockedOn.action) }, model.callout),
         facts: [
           model.fact,
           current && { label: "Task", value: [single(current.brief), paint.dim(taskStatus(current, snapshot))], lines: 3 },
+          longWait && waitFact(longWait),
           { label: "Waits on", value: waitsOnText(snapshot, memberSessions.map(s => s.id), current) },
           { label: "Job", value: jobText(snapshot, memberSessions.map(s => s.runtimeSessionId)) },
           { label: "Owns", value: single(membership?.responsibility) },
           { label: "Folder", value: paint.path(agent?.canonicalWorkspace || "") },
           { label: "Team", value: [row.sessionCount ? row.sessionCount + (row.sessionCount === 1 ? " conversation" : " conversations") : "", row.reportCount ? row.reportCount + (row.reportCount === 1 ? " direct report" : " direct reports") : ""].filter(Boolean).join(" · ") },
         ],
+        ...(longWait ? { text: [paint.dim(WAIT_NOTE)] } : {}),
       };
     }
     case "workspace": {
@@ -99,9 +108,10 @@ export function detailFor(view, row) {
       return {
         title: row.title,
         context: row.manager ? "Manager conversation" : row.independent ? row.workspace : (single(agent?.name) || "Member") + " · " + (single(team?.name) || "Team"),
-        state: stateLine(row.status, row.time),
+        state: row.longWait ? waitState(row.longWait) + paint.dim(" · " + row.time) : stateLine(row.status, row.time),
         callout: first(waiting, model.callout),
-        facts: [model.fact, task && { label: "Task", value: single(task.brief), lines: 3 }, { label: "Waits on", value: waitsOnText(snapshot, sessionIds, task) }, { label: "Job", value: jobText(snapshot, row.sessionId) }, { label: "Session", value: paint.dim(row.sessionId) }],
+        facts: [model.fact, task && { label: "Task", value: single(task.brief), lines: 3 }, row.longWait && waitFact(row.longWait), { label: "Waits on", value: waitsOnText(snapshot, sessionIds, task) }, { label: "Job", value: jobText(snapshot, row.sessionId) }, { label: "Session", value: paint.dim(row.sessionId) }],
+        ...(row.longWait ? { text: [paint.dim(WAIT_NOTE)] } : {}),
       };
     }
     case "more": return { title: row.title, context: (single(agent?.name) || "Member") + " · " + (single(team?.name) || "Team"), text: ["Every conversation this member has in the team."] };
@@ -114,14 +124,15 @@ export function detailFor(view, row) {
       const task = byId(snapshot.tasks, row.taskId);
       return {
         title: row.title, context: row.context,
-        state: stateLine(row.status, row.time && "running " + row.time),
+        state: row.longWait ? waitState(row.longWait) + paint.dim(" · running " + row.time) : stateLine(row.status, row.time && "running " + row.time),
         callout: first(row.status === "Needs input" && { text: "! Waiting for your answer", tone: "warning" }, model.callout),
         facts: [
           { label: task ? "Task" : "Doing", value: task ? single(task.brief) : single(row.note).split(" · ")[0], lines: 3 },
+          row.longWait && waitFact(row.longWait),
           { label: "Job", value: jobText(snapshot, row.sessionId) },
           model.fact,
         ],
-        text: [paint.dim("Keeps running if you leave Rind.")],
+        text: [paint.dim(row.longWait ? WAIT_NOTE : "Keeps running if you leave Rind.")],
       };
     }
     case "task": {
@@ -179,7 +190,7 @@ export function detailFor(view, row) {
         title: row.title, context: "Leader " + (single(leader?.name) || "not chosen yet"),
         callout: s.needs ? { text: "! " + s.needs + (s.needs === 1 ? " task needs you" : " tasks need you") } : undefined,
         facts: [
-          { label: "Members", value: s.members + (s.working ? " · " + s.working + " Working" : "") },
+          { label: "Members", value: s.members + (s.working ? " · " + s.working + " Working" : "") + (s.waiting ? paint.notice(" · " + s.waiting + " Waiting") : "") },
           { label: "Tasks", value: s.queued + " Queued · " + s.delivered + " Delivered" },
           { label: "New in", value: paint.path(team?.createRoot || "") },
         ],

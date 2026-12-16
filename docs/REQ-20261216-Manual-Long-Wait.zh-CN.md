@@ -1,0 +1,445 @@
+# RindTest：`notify=manual` 任务长等待问题归档与兜底方案（2026-12-16）
+
+> 状态：档 1（观察）已实现、已测试，随本文在 RindTest 仓库本地提交；未 push、未部署、未上线，上线另行决定。界面上的六项决定已在 2026-12-16 拍板，见第 6 节。档 2、档 3 未开始，相关段落仍是提案。
+
+## 1. 问题
+
+受派成员在一个回合里，对同一个 `notify=manual` 后台任务反复调用 `task_control(action="wait")`，一跳最长 300 s，持续几十次到上百次，回合被占住数小时。
+
+触发场景（2026-12-15 晚）：派单把「等某个条件成立」当成交付内容派下去，成员写了一个有界的轮询脚本并按 `manual` 启动，之后只能用阻塞的 `wait` 在回合内取结果。
+
+## 2. 证据
+
+口径：`/home/wesley/.rind/sessions` 下会话名不早于 `20261001`、且至少有一次真实 `manual` 启动（`bash` 调用的 `args.notify === "manual"`，输出带 task id）的 526 个会话。读它们的 `tool_calls.jsonl` 和 `tasks.jsonl`，只统计真正转到后台的任务。扫描时间 2026-12-16 11:10（UTC+8）。`on_exit` 一列不是全量，是同一批会话里的对照样本。
+
+| 指标 | `on_exit`（同样本对照） | `manual` |
+|---|---|---|
+| 任务数 | 7089 | 1897 |
+| 从未被 `wait` | 29.8% | 26.9% |
+| 每任务 `wait` 次数 P50 / P90 / P95 / P99 | 1 / 6 / 8 / 22 | 1 / 10 / 18 / 48 |
+| 被等 ≥11 次 | 173（2.4%） | 179（9.4%） |
+| 被等 ≥30 分钟 | 35（0.5%） | 33（1.7%） |
+| 被等 ≥60 分钟 | 9 | 14（0.7%） |
+| 累计等待时长 | 212 小时 | 120 小时 |
+
+- **集中度**：`manual` 车道里，「≥11 次」的任务占 58% 的等待调用，「≥30 分钟」的任务占 30% 的等待时长。
+- **`manual` 不是服务车道**：1897 个任务的最终状态为完成 1485（78.3%）、取消 155、超时 139、失败 113、丢失 2、仍在运行 3（0.16%）；命令像服务的只有 5 个。
+- **「≥30 分钟」那 33 个的成色**：全部是会结束的作业（25 完成、5 超时、2 失败、1 取消）；30 个是模型正坐在 `wait` 里时拿到结果的；作业寿命中位数 60 分钟。
+- **同一回合**：最长的 7 个案例，任务都在同一回合启动，启动到最后一次等待之间没有真实用户输入。
+- **当晚样本**：会话 `20261215_190236_317a384c`，`wait_r3_gate.py --bound-min 150`，一个任务上 25 次等待共 122 分钟，另一个 17 次共 84 分钟；两个任务最终都是 `failed`，寿命 150 分钟和 90 分钟。
+- **单次往返的代价**（该会话 `meta.json` 的 `latest_sampling_usage`）：input 96,844，其中缓存命中 95,680（98.8%），output 932。该会话此时已压缩过 2 次，上下文占用 48%。每次交互在上下文里留两行，约 300 token（粗估）。
+
+## 3. 起因
+
+不是近期回归，是 2026-09-22 上游一次修复的设计产物。
+
+| 日期 | 提交 | 加进了什么 |
+|---|---|---|
+| 09-22 | `b6459d60` feat(shell): unify managed execution and explicit task control | `task_control` 和它的 `wait` |
+| 09-22 | `41bd51cd` fix(tasks): finalize process ownership delivery and bounded recovery | 「do not repeatedly poll」「Use `notify="manual"` for servers/watchers」「no independent daemons」三句话首次出现 |
+| 10-16 | `c99a152f` fix(shell): … clarify task wait | 运行提示「or end your turn and rely on notify=on_exit」，不区分 notify |
+| 10-29 | `7f3d181e` feat(runtime): implement native TypeScript runtime kernel | 以上原样移植进 TS 内核 |
+| 12-15 | `332f89fe`（Commit 20） | `wait_ms` 上限 60000 → 300000；`on_exit` 任务 `WaitBudgetExceeded` |
+
+`41bd51cd` 里的原话：
+
+> The default `on_exit` policy delivers completion without model polling and can continue an idle session. Use `manual` for services/watchers.
+
+已排除：Commit 20（只改了每跳长度）；本周分支的提交；Plan-Guard（12-07 至 12-14 的 20 个重等待会话里只有 3 个出现过，1 个在循环之前）。
+
+## 4. 约束：不破坏特性
+
+这个设计是为了让 agent 不频繁和后台任务交互，它在生产上是生效的，要保护的是：
+
+- `on_exit` 退出后自动续跑：等待期间模型不采样。
+- 阻塞式 `wait` 取代轮询：从未被 `wait` 的 `manual` 任务，`read` 次数 P50 为 0、P90 为 1。
+- `manual` 不唤醒、不占 request。
+- 300 s 一跳：每小时等待的往返从 60 次降到 12 次。
+
+因此以下改法**不做**：改写 `bash` 描述里的「servers/watchers」；给 `notify` 参数加 description；全局改运行提示。三者的作用面都是所有启动。
+
+## 5. 方案
+
+### 5.1 共用底座（三档都要）
+
+已实现。
+
+- `ProcessRecord`（[shell-tools.ts](../runtime/src/infrastructure/tools/shell-tools.ts) `:329`，两个字段在 `:358-359`）加两个内存字段 `wait_timed_out_ms`、`wait_timed_out_count`，两条车道都计，按任务累计。
+- `taskControl` 的 wait 分支（`:1018-1041`）在 `waitRecord` 返回 `yield_timeout` 时累加这次真正阻塞的时长（`:1033-1035`）。等到结果而返回的等待不算。现有的 `wait_timeouts` 和预算判断（`:1019-1021`、`:1036-1037`）不动。
+- 阈值常量 `LONG_WAIT_MS`（`:321`），默认 60 分钟。注入口：`ProcessSupervisor` 构造函数（`:588`）、`ShellTools` 构造函数（`:1617`）、`RuntimeWorker` 构造选项 `longWaitMs`（[worker.ts](../runtime/src/server/worker.ts) `:229-230`、`:252`），以及环境变量 `RIND_LONG_WAIT_MS`（`:195-200`）。不是正数的值一律忽略，照 `RIND_RUNTIME_IDLE_TTL_MS` 的先例（[shared-server.ts](../runtime/src/client/shared-server.ts) `:57`）；共享宿主以子进程启动 worker，环境变量靠继承传下去。生产不设，就是 60 分钟。
+- 两条车道都计，但只有 `manual` 任务够得到阈值：`on_exit` 任务第 3 次超时的等待就被预算规则拒了（`WAIT_TIMEOUT_BUDGET = 2`，`:313`、`:1019-1021`），一生最多累计 2 跳、10 分钟。第 2 节里 `on_exit` 被等 ≥60 分钟的 9 个任务全部启动于 12-12 或更早，早于这条规则。代码不特判车道，将来规则变了，观察仍然成立。
+- 不落盘（运行时重启后计数清零）、不改 schema、不改文案，阈值以下的行为逐字节不变。
+
+### 5.2 档 1：观察
+
+已实现。目的：让人看见，模型看到的任何东西都不变。
+
+数据只走一条通路：运行时把过阈值的任务经一个新事件 `long_wait_changed` 写进 live 表；共享宿主随 `sessions_changed` 推给 agent-management，原样透传；frontend-cli 自己派生显示。成员的状态值仍然是 `Working`：没有新增状态，筛选、排序、`teamStatus`、`branchStatus`、`statusOk`、`STATUS_FILTERS` 都没改，行模型只是多挂一个 `longWait` 属性，画法由渲染处决定。没改到的界面照旧显示 `Working`，不会回落成 `Idle`。
+
+> 和最初设想的差别一：最初打算经 `session/replay` 对账把 `longWait` 记在 run 上。核对后发现 Background 页读的是 live 表，不走对账；而且 `background_wait` 按设计只收 `on_exit` 任务（[execution.ts](../runtime/src/server/execution.ts) `:424`），被等的 `manual` 任务永远不在里面，一跳 `wait` 超时也不发任何事件。所以改为直接给 live 表加字段，agent-management 不再有逻辑改动。
+>
+> 差别二：`long_wait_changed` **必须**进 `OBSERVE_EVENTS` 白名单（[runtime-protocol.ts](../runtime/src/protocol/runtime-protocol.ts) `:247-264`，条目在 `:257`）。共享宿主对没人订阅的会话只放行白名单事件（[dispatcher.ts](../runtime/src/server/dispatcher.ts) `:1928`、shared-server.ts `:202`），而长等待成员的会话恰恰是没人打开的那一种。不进白名单，这个功能在真实部署里就是死的。这一点做过变异验证：拿掉白名单条目，真实路径的测试变红。
+
+| 位置 | 改什么 |
+|---|---|
+| `shell-tools.ts` | 见 5.1。另加只读查询 `longWaitingTasks(sessionId)`（`:1048`）：该会话里仍在跑、累计等待过阈值的任务，`{task_id, waited_ms, timed_out_waits, command}`，最长的在前 |
+| execution.ts `:83-91`、`:315-410` | 状态机。`longWaitPublished` 记 live 表实际收到的最后一份报告，`longWaitSetAside` 记被搁置的会话，`taskControlCalls` 记每个 `task_control` 调用是不是 `wait`，`publishLongWait` 发事件 |
+| execution.ts 的钩子 | `trackLongWait`（挂在 `updateLiveEvent`，`:806`）：`task_control wait` 发起时把搁置的标签放回（`:380`），它的 `tool_result` 到来时重算；`task_control` 的其他动作（`list` / `read` / `cancel`）不改变标签（`:393`）；任何非 `task_control` 的工具调用、回合结束（completed / failed / cancelled）则搁置。`taskChanged`（`:308-311`）：任务变化时重算，结束的任务把它的等待带走。泵的送达点（`:505-511`）与 resync 分支（`:526-527`）。会话释放时清掉记录（`:1466`、`:1503`） |
+| runtime-protocol.ts `:257` | `OBSERVE_EVENTS` 加 `long_wait_changed` |
+| [live-sessions.ts](../runtime/src/client/live-sessions.ts) `:11-17`、`:32`、`:233-243` | `LiveLongWaitState`；`LiveSessionEntry.longWait?: … \| null`；`event()` 加一个分支：回合不在 running 就当迟到的报告丢掉，内容没变就不 `changed()`，不改 `updatedAt`。回合结束（`:264`）、`settle`（`:175`）、`reset`（`:163`）清空 |
+| worker.ts `:195-200`、`:252` | `longWaitMs` 选项与 `RIND_LONG_WAIT_MS` |
+| agent-management [projection.ts](../agent-management/src/projection.ts) `:8` | 类型 `LiveSession` 加可选字段 `longWait`。[service.ts](../agent-management/src/service.ts) `:561` 已把 live 表原样放进快照，[ipc.ts](../agent-management/src/ipc.ts) `:173-177` 已收 `sessions_changed`，`:181` 的对账触发清单不含这个事件，都不用改 |
+| frontend-cli [agents-model.js](../frontend-cli/lib/agents-model.js) | `longWaitOf`（`:48`）、`waitLabel`（`:54`）。`teamSessions`（`:117`）给会话挂 `longWait`；`sessionRow`（`:135-139`）、成员行（`:195-199`）、`backgroundRows`（`:559`，取值在 `:570-574`）只在 `status === "Working"` 时带出去。`onlyWaiting`（`:291-299`）；`teamSummary`（`:301-308`）的 `working` 排除「只是在等」的成员，新增 `waiting` |
+| frontend-cli [agents-view.js](../frontend-cli/lib/agents-view.js) | `WAIT_GLYPH`、`waiting`、`waitWord`（`:29-31`）；成员行、会话行、Background 行的字形与右列（`:74`、`:82-83`、`:95`、`:101`、`:110`、`:137-138`） |
+| frontend-cli [agents-detail.js](../frontend-cli/lib/agents-detail.js) | 状态行、`Waiting` 事实、一句提示（`:14-17`；用在成员 `:77-92`、会话 `:111-114`、live 行 `:127-135`） |
+| frontend-cli [agents-keys.js](../frontend-cli/lib/agents-keys.js) `:36` | 图例加一行 `◔` |
+
+不改的：`session/replay`、agent-management 的 `ipc.ts` / `service.ts` / `model.ts`、`background_wait`、顶栏、Inbox、Manager 页与 Independent 页的行（`managerRows`、`independentRows`）。
+
+刷新节奏（按实现）：
+
+- 跨阈值时发一次；之后每次超时的等待结束发一次，间隔就是一跳（最长 5 分钟）；清除时发一次空报告。
+- 同一会话同时只排队一份，新报告替换旧的（`queueTaskEvent` 的键是 `${sessionId}:long_wait_changed`，`:465`），live 表不会被告知一个离开时已经过期的状态。
+- `longWaitPublished` 在泵里送达时才更新（`:505-511`）。队列满 128 条被挤掉的报告，由既有的 resync 分支补发（`:526-527`）；resync 分支只在队列为空时运行，不会循环。
+- 每次是一个事件；agent-management 不因此对账。阈值以下，这条通路什么都不发（`:339`：没有已发布的、没有在路上的、也没有要显示的，直接返回）。
+
+清除规则（按实现）：
+
+- 会话里出现任何非 `task_control` 的工具调用，就清掉，搁置到这个会话下一次 `task_control wait`。
+- `task_control` 里不是 `wait` 的动作（`list` / `read` / `cancel`）不改变标签：清着的不会被它找回来，显示着的也不会被它清掉。进程没见过请求记录的调用按 `wait` 处理，宁可多显示一次，也不让长等待因为漏了一个事件而被藏住。
+- `wait` 一发起就把搁置的标签放回，因为从这一刻到结果到来，回合确实在等；结果到来时按新的累计重算。
+- 回合结束（completed / failed / cancelled）清掉。
+- 任务结束，它的等待随之消失；会话里再没有过阈值的任务就清空。
+- 两跳之间显示的分钟数不走动，最多滞后一跳。
+
+界面效果见第 6 节。
+
+### 5.3 档 2：给出口
+
+未实现。目的：过阈值后告诉模型真相，再给一个原地换车道的动作。模型不调用，就和现在完全一样。
+
+| 位置 | 改什么 |
+|---|---|
+| `shell-tools.ts` `taskControl` 的 wait 分支（`:1018-1041`） | 新增 `action === "watch"`：任务未结束且 `notify` 不是 `on_exit` 时，把 `record.notify` 改成 `"on_exit"` 并 `save(record, { notify: "on_exit", lane_switched: true })` |
+| `shell-tools.ts` 工具描述（`:1879-1896`，`action` 枚举在 `:1885`） | `action` 枚举加 `"watch"`，描述加一句（全局可见的 schema 变化） |
+| `shell-tools.ts` wait 分支（`:1041` 之后） | `manual` 且过阈值时，往 `meta` 里放 `long_wait` |
+| [result-normalizer.ts](../runtime/src/infrastructure/persistence/result-normalizer.ts) `projectShellForModel`（`:329-335`） | 仅当 `meta.long_wait` 存在时追加一句 |
+
+为什么改一个字段就够：唤醒路径的闸门全部读 `record.notify`，换车道后自动生效，不用新写唤醒逻辑。闸门清单：[context-manager.ts](../runtime/src/application/context-manager.ts) `:3315`、execution.ts `:424`、`:570`、`:713`、[turn-runner.ts](../runtime/src/core/turn-runner.ts) `:1231`、shell-tools.ts `:1019-1021`。
+
+追加的那句话（草案）：
+
+> You have waited 32 min on this task over 7 timed-out waits. It was started with notify=manual, so it will not resume this session by itself. To be resumed when it exits, call task_control (action watch, task_id X) and end your turn. You can also keep waiting as before.
+
+限制：只换本回合启动的任务（`origin_turn_id` 对比当前回合）。上一回合启动的任务换了车道，会在 request 结束后触发续跑，而成员 run 已经结束，agent-management 如何处理这种迟到的续跑尚未核实。
+
+换车道后 on_exit 的预算规则生效：再超时 2 次等待被拒，要求结束回合（此时是真话）。
+
+收益估计（只是量级）：被等 ≥60 分钟的 14 个任务合计 22.9 小时（补扫于 2026-12-16 12:22，占该车道 120 小时等待时长的 19.1%），其中超出 60 分钟的部分是 8.9 小时。按 60 分钟阈值，约 14 小时仍是忙等，约 8.9 小时变成零交互；按现在 300 s 一跳计，样本期内合计少约 107 次往返（8.9 × 12）。
+
+### 5.4 档 3：自动兜底
+
+未实现。在共用底座的 wait 分支里，`manual` 且累计等待过阈值且没换过，就执行和 `watch` 相同的切换。没有 schema 变化，没有文案变化；现有的「or end your turn and rely on notify=on_exit」从这一刻起变成真话。
+
+待定：换车道后预算规则是否生效。生效则过阈值后约 10 分钟等待被拒，但有唤醒保证；豁免则等待永不被拒，只是多了一条安全出口，需要多一个标记字段。
+
+## 6. 档 1 的界面效果
+
+落点一句话：**只报告，不介入**。阈值以下，界面上没有任何痕迹；过了阈值，成员行和会话行把 `● Working` 换成 `◔ Waiting 1h00`，其余能不动就不动。不拒绝、不打断、不改等待的长度；要不要进去，由人决定。
+
+六项决定（2026-12-16 拍板）：
+
+| # | 问题 | 决定 |
+|---|---|---|
+| 1 | 阈值 | 60 分钟。300 s 一跳，即第 12 跳末尾 |
+| 2 | 名称与字形 | `Waiting` + `◔`，色调 `notice` |
+| 3 | 顶栏加不加 `◔ N Waiting` | 不加 |
+| 4 | Inbox 列不列过阈值的成员 | 不列。Inbox 的语义是「等你」，这时成员并不等你 |
+| 5 | 左侧栏团队行加不加 `◔ N` | 不加 |
+| 6 | 团队行尾的 `● N` 数不数「只是在等」的成员 | 不数：`● 3` → `● 2` |
+
+「只是在等」的判定（`onlyWaiting`，agents-model.js `:291-299`）：成员状态是 `Working`，它所有在跑的回合都是长等待，并且没有尚未被 Runtime 报告的 starting / running run。一个成员在一个会话里等、在另一个会话里干活，就算在工作。
+
+下面是仓库里真实的 `frontend-cli/lib`（即这次提交的代码）用 `renderAgents` 在 130 列下渲染的结果。团队、成员和时间是按 2026-12-15 当晚情形构造的示例，不是当晚的截图：三个成员各一个任务，eval 和 eng-qa 都在 5 分钟一跳地等 round-5 上线，eval 从 19:20 等起，eng-qa 从 20:00 等起。每行文字取自渲染输出，只按区域（顶栏 / 左侧栏 / 主区 / 右侧面板）重新分组，`·` 是分组分隔；顶栏里面包屑与状态之间的空白做了压缩。
+
+| 位置 | 现在 | 档 1 之后 |
+|---|---|---|
+| 顶栏 | `● 3 Working  ● Connected` | 不变 |
+| 左侧栏 › Inbox | 无条目 | 不变。列表仍写「Nothing needs you right now」 |
+| 左侧栏 › Background | `● 3` | 不变。它数的是还在跑的会话 |
+| 左侧栏 › 团队行 | `› ● ResearchDesk  ● 3` | `› ● ResearchDesk  ● 2`。行首字形不变；行尾 `● N` 不再数「只是在等」的成员（决定 6） |
+| 主区 › 成员行 | `eval    Eval  ● Working · 1 task` | `eval    Eval  ◔ Waiting 1h00 · 1 task` |
+| 主区 › 会话行 | `● Run v1 acceptance once round-5 is live   Working    1h` | `◔ Run v1 acceptance once round-5 is li…   Waiting 1h00    1h`。末尾的 `1h` 仍是会话已运行时长 |
+| 主区 › Tasks 标签 | — | 不变 |
+| 右侧面板（选中该成员或该会话） | `● Working` | `◔ Waiting 1h50`；不加 callout；事实多一条 `Waiting`（命令，加一句超时了几跳）；一句提示「Rind only reports this and does not step in.」 |
+| 左侧栏 › Background 页 | `● eval — Task: … · 2h` | `◔ eval — Task: … Waiting 1h50 · 2h` |
+| 帮助（`?`） | — | Status 一组多一行 `◔  Waiting on a task; resumes by itself` |
+| Manager 页、Independent 页 | `● Working` | 不变 |
+
+动态过程：
+
+1. 同一任务累计等待满 60 分钟（300 s 一跳，第 12 跳末尾；本例 20:20），运行时发一次 `long_wait_changed`，成员行和会话行同时变成 `◔ Waiting 1h00`，团队行尾 `● 3` 变 `● 2`。
+2. 之后每一跳结束再发一次，数字跟着走：`1h00` → `1h50`（21:10）。两跳之间数字不动。
+3. 成员转去干别的（任何非 `task_control` 的工具调用）、回合结束或任务结束，运行时发一次空报告，行回到 `● Working` 或 `· Idle`，团队行的数字跟着回来。
+4. 想介入的时候：选中会话行按 Enter 进入对话，输入一句话。输入立刻释放正在进行的 `wait`（`submitInput` → `releaseWait`，execution.ts `:1187`），成员在下一个边界读到。之后标签怎样，取决于成员做什么：转去调用别的工具就清掉（见下面「输入一句话之后」那一帧）；只是用 `task_control` 列一下任务，标签不会因此回来；直接回到 `task_control wait`，标签在它发起时就回来，结果到来时按新的累计重算。档 1 不替人做这一步。
+
+阈值前（20:15，eval 已等 55 分钟）：
+
+```
+ Agents › ResearchDesk › Organization                    ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+ › ● ResearchDesk         ● 3
+   + New team
+  ·
+   Organization   Tasks 3
+  › eng-ops    Leader                             ● Working · 1 task
+    ├─ ● Watch the upgrade rollout                     Working    1h
+    ├─ eng-qa  QA                                 ● Working · 1 task
+    │  └─ ● Re-verify the P0 fix once round-5 is l…    Working    1h
+    └─ eval    Eval                               ● Working · 1 task
+       └─ ● Run v1 acceptance once round-5 is live     Working    1h
+```
+
+跨过阈值（20:20，第 12 跳结束）：
+
+```
+ Agents › ResearchDesk › Organization                    ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+ › ● ResearchDesk         ● 2
+   + New team
+  ·
+   Organization   Tasks 3
+  › eng-ops    Leader                             ● Working · 1 task
+    ├─ ● Watch the upgrade rollout                     Working    1h
+    ├─ eng-qa  QA                                 ● Working · 1 task
+    │  └─ ● Re-verify the P0 fix once round-5 is l…    Working    1h
+    └─ eval    Eval                          ◔ Waiting 1h00 · 1 task
+       └─ ◔ Run v1 acceptance once round-5 is li… Waiting 1h00    1h
+```
+
+一小时五十分钟后（21:10，eng-qa 也过了阈值）：
+
+```
+ Agents › ResearchDesk › Organization                    ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+ › ● ResearchDesk         ● 1
+   + New team
+  ·
+   Organization   Tasks 3
+  › eng-ops    Leader                             ● Working · 1 task
+    ├─ ● Watch the upgrade rollout                     Working    2h
+    ├─ eng-qa  QA                            ◔ Waiting 1h10 · 1 task
+    │  └─ ◔ Re-verify the P0 fix once round-5 is… Waiting 1h10    2h
+    └─ eval    Eval                          ◔ Waiting 1h50 · 1 task
+       └─ ◔ Run v1 acceptance once round-5 is li… Waiting 1h50    2h
+```
+
+同一时刻的右侧面板（选中 eval 的成员行，面板宽 33 列）：
+
+```
+eval
+Eval
+◔ Waiting 1h50
+Task
+  Run v1 acceptance once round-5
+  is live
+  Working
+Waiting
+  python3 wait_r3_gate.py
+  --bound-min 150 …
+Folder
+  /w/eval
+Team
+  1 conversation
+Rind only reports this and does
+not step in. Join the
+conversation to watch or step
+in.
+```
+
+选中 eval 的会话行：
+
+```
+Run v1 acceptance once round-5
+is live
+eval · ResearchDesk
+◔ Waiting 1h50 · 2h
+Task
+  Run v1 acceptance once round-5
+  is live
+Waiting
+  python3 wait_r3_gate.py
+  --bound-min 150 …
+Session
+  r-eval
+Rind only reports this and does
+not step in. Join the
+conversation to watch or step
+in.
+```
+
+输入一句话之后（21:12，eval 读到输入，转去调用别的工具）：
+
+```
+ Agents › ResearchDesk › Organization                    ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+ › ● ResearchDesk         ● 2
+   + New team
+  ·
+   Organization   Tasks 3
+  › eng-ops    Leader                             ● Working · 1 task
+    ├─ ● Watch the upgrade rollout                     Working    2h
+    ├─ eng-qa  QA                            ◔ Waiting 1h12 · 1 task
+    │  └─ ◔ Re-verify the P0 fix once round-5 is… Waiting 1h12    2h
+    └─ eval    Eval                               ● Working · 1 task
+       └─ ● Run v1 acceptance once round-5 is live     Working    2h
+```
+
+成员交回之后（21:25，eval 的回合结束）：
+
+```
+ Agents › ResearchDesk › Organization                    ● 2 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 2
+ ─ TEAMS · 1 ────────────────
+ › ● ResearchDesk         ● 1
+   + New team
+  ·
+   Organization   Tasks 3
+  › eng-ops    Leader                             ● Working · 1 task
+    ├─ ● Watch the upgrade rollout                     Working    2h
+    ├─ eng-qa  QA                            ◔ Waiting 1h25 · 1 task
+    │  └─ ◔ Re-verify the P0 fix once round-5 is… Waiting 1h25    2h
+    └─ eval    Eval                                    Idle · 1 task
+       └─ · Run v1 acceptance once round-5 is live        Idle    2h
+```
+
+左侧栏 › Background 页（21:10）：
+
+```
+ Agents › Background                                     ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+ › ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+   ● ResearchDesk         ● 1
+   + New team
+  ·
+  ─ RUNNING NOW · 3 ────────────────────────────────────────────────
+    ● eng-ops — Task: Watch the upgrade rollout   ResearchDesk ·  2h
+    ◔ eng-qa — Task: Re-verify th… Waiting 1h10 · ResearchDesk ·  1h
+  › ◔ eval — Task: Run v1 accepta… Waiting 1h50 · ResearchDesk ·  2h
+  ─ SERVICES ───────────────────────────────────────────────────────
+    ● Agents management                             pid 4310 · up 2h
+    ● Shared Runtime                    pid 4318 · up 2h · 3 running
+    [ Stop all agents… ]  S
+```
+
+左侧栏 › Inbox 页（21:10）：两个成员都在长等待，Inbox 里什么都没有。
+
+```
+ Agents › Inbox                                          ● 3 Working  ● Connected
+   ◆ Manager
+   ◇ Independent
+   ● Background           ● 3
+ ─ TEAMS · 1 ────────────────
+   ● ResearchDesk         ● 1
+   + New team
+  ·
+      Nothing needs you right now
+```
+
+帮助（按 `?`，节选左栏 Status 一组）：
+
+```
+│ Status
+│  !          Needs you
+│  ●          Working
+│  ◔          Waiting on a task; resumes by itself
+│  ↻          Running a job; resumes by itself
+│  ⋯          Delegated to its members
+│  ◦          Queued
+│  ?          Unconfirmed: check it stopped
+│  ○          Open on a screen
+│  ·          Idle
+```
+
+主区不足 90 列时（`DETAIL_AT`，agents-view.js `:13`），右侧面板显示在列表下方；行上的 `◔ Waiting 1h50` 不变。树宽不足 56 列时 `Working` 本来就只画 `●`，`Waiting` 同样只画 `◔`。
+
+连带效果（需要知道，可以否决）：
+
+- 顶栏的 `● 3 Working` 不随团队行变。顶栏自己数 `memberships.status === "Working"`（agents-view.js `:380`），不读 `teamSummary`，而状态值一直是 `Working`。于是帧 B 里顶栏是 `● 3 Working`，团队行是 `● 2`：前者答「多少成员还在回合里」，后者答「多少成员在干活」。
+- `teamSummary` 多了一个 `waiting` 计数。目前只有团队面板的 `Members` 行会显示它（`3 · 1 Working · 2 Waiting`，agents-detail.js `:193`），而那个面板在生产界面里到不了（`view.entries` 只来自 `entriesFor`，里面没有团队行），所以这一行只在测试里看得到。
+
+已知限制：
+
+- 计数只在内存里。Runtime 重启后从零开始；任务记录不落盘，`tasks.jsonl` 没有新字段。
+- `session/replay` 不带 `long_wait_changed`。晚加入的观察者要等下一跳（最长 5 分钟）才看到。
+- 分钟数在两跳之间不走动，最多滞后一跳。
+- 成员行取该成员所有会话里最长的一个等待；一个成员同时在几个会话里等，只显示最长的那个。
+- 第 2 节的「≥60 分钟」是 14 个任务，那是扫描口径：所有 `wait` 调用的时长之和，含最后等到结果的那一次。运行时只累计超时的等待，所以真实触发集不超过 14 个。
+
+## 7. 验证
+
+已做的（2026-12-16，全部走真实入口）：
+
+1. **真实共享宿主端到端**（[long-wait-observe.test.js](../runtime/test/long-wait-observe.test.js)）：真 `RuntimeWorker`、真 socket 观察者、`rind/session/deliver` 投递，会话没有任何窗口打开；`RIND_LONG_WAIT_MS=1500`，让真实的 1 s 等待在第二跳跨过阈值。
+   - 阈值以下：一次超时的等待，零报告；`sessions_changed` 里的条目从不带 `longWait`。
+   - 跨阈值：报告形状 `[[2],[3],[]]`，即第二次超时等待后报告，第三次后刷新，回合结束时的那份清空；live 表在回合 `running` 时带着它，回合 `idle` 后为空。
+   - 回合转去干别的：`[[2],[]]`，清空发生在回合结束之前 800 ms 以上。
+   - 转去干别的之后用 `task_control list` 列任务：仍是 `[[2],[]]`。清空属于那次别的工具调用，早于模型决定列任务的那个请求；`list` 的结果没有把标签找回来。
+   - 转去干别的之后再次 `wait`：`[[2],[],[2],[3],[]]`。第三个报告在模型决定再次等待的请求之后 700 ms 以内到达（这一跳本身 1000 ms），第四个报告与这次 `wait` 的结果同步。
+   - 模型什么都没被告知：fixture 收到的全部请求里没有 `long_wait`、`waited_ms`、`timed_out_waits`、`wait_timed_out`。
+2. **真实进程的监督器级测试**（`shell-and-tasks.test.js`）：两条车道的超时等待按任务累加，过阈值才报告；`wait` 的返回和落盘的内容不变。
+3. **live 表**（`live-sessions.test.js`）：`long_wait_changed` 的分支与清理时机；`long_wait_changed` 加进了「每个 createLiveSessions 会响应的事件都是 observer 事件」那条既有测试的清单。
+4. **变异验证**（三次，各自让第 1 项的真实路径测试变红）：拿掉 `OBSERVE_EVENTS` 里的 `long_wait_changed`；让任意 `task_control` 的结果都触发重算；去掉「`wait` 发起时放回标签」。
+5. **agent-management**：没有逻辑改动，只加了一个可选类型字段。现有用例 127 项，126 过；失败的那条（`rind.test.js:273`，「a leader conversation delegates work and the delivery returns as its own turn」）在改动前的基线里就是失败的，与 live 表无关。
+6. **frontend-cli**（[agents-long-wait.test.js](../frontend-cli/test/agents-long-wait.test.js)，9 项）：阈值以下逐字不变，空报告和缺字段都回到原样；跨阈值后成员行、会话行、Background 行带 `longWait`，状态值与排序不变，`STATUS_FILTERS` 里没有 `Waiting`；团队行的 `● N` 排除「只是在等」的成员，其余字段逐项不变；Inbox 列表与整页逐字不变；顶栏逐字节不变；四种宽度（40 / 52 / 60 / 84 列）不越界；详情面板与图例。
+7. **回归数字**：runtime 181 项全过；frontend-cli 819 项，811 过、0 失败、8 取消（取消的 8 条是 `cli-input-actions` 里基线就有的 `cancelledByParent`；基线 802 过 + 8 取消）。
+
+没做的：
+
+- **历史回放**没有做。触发集的上界是第 2 节的 14 个任务（口径见第 6 节）。
+- **上线后复扫**：P50、P90、「≥30 分钟占比」三个数不变，才算没破坏。档 1 不改模型看到的任何东西，这一条是保险，不是证明。
+
+环境说明：runtime 的 `http-proxy.test.js`「routes via HTTP_PROXY and respects NO_PROXY」在本机 shell 里会失败，原因是 shell 里有小写的 `no_proxy=127.0.0.1,localhost,::1`，而测试只清空大写的 `NO_PROXY`；在 `env -u no_proxy` 下通过。与本次改动无关。
+
+## 8. 已定与仍待定
+
+已定（2026-12-16）：
+
+1. 档 1 的六项界面决定（第 6 节）。
+2. 状态值保持 `Working`，不给投影加新状态；行模型只挂 `longWait` 属性，画法由渲染处决定。
+3. 清除规则（5.2）：非 `task_control` 的工具调用、回合结束、任务结束都会清掉；只有 `task_control wait` 能把标签找回来，发起时放回，结果到来时重算；`task_control` 的其他动作不改变它。
+4. `long_wait_changed` 进 `OBSERVE_EVENTS`。
+5. 阈值的注入口：`longWaitMs` 构造选项 + `RIND_LONG_WAIT_MS`；生产不设，即 60 分钟。
+
+仍待定：
+
+1. 档 1 何时上线。代码只在 RindTest 本地提交，未 push、未部署、未重启生产。
+2. 顶栏 `● N Working` 与团队行 `● N` 的口径不同（第 6 节「连带效果」），是否接受。
+3. 档 2 的全局 schema 变化是否接受。
+4. 档 3 换车道后预算规则是否生效。
+
+## 9. 数字复现
+
+会话名单：会话名前 8 位 ≥ `20261001`，且 `tool_calls.jsonl` 里存在 `name === "bash"`、`args.notify === "manual"`（`args` 缺失时解析 `raw_args`）、`model_content` 匹配 `task_[0-9a-f]{32}` 的行。
+
+每个任务：`bash` 行给出 task id 和 notify（缺省为 `on_exit`）；`task_control` 行里 `args.action === "wait"` 的时长取 `ts_end - ts_start`；最终状态取 `tasks.jsonl` 里该任务的最后一条记录。
+
+≥60 分钟的合计等待时长来自另一次补扫（2026-12-16 12:22，UTC+8）：同样的会话名单和逐任务口径，对每个任务把 `wait` 调用的时长相加。`manual` 车道被等 ≥60 分钟的 14 个任务合计 22.9 小时，超出 60 分钟的部分 8.9 小时，最终状态完成 10、超时 2、失败 2；`on_exit` 的 9 个任务合计 16.8 小时，全部启动于 2026-12-12 或更早，全部完成。同一次扫描里 `manual` 被等 ≥30 分钟的是 33 个 / 35.7 小时 / 29.7%，与第 2 节一致。
+
+注意 `wait_ms` 上限在 2026-12-15 18:37 从 60 s 改为 300 s，次数在前后不可比，时长可比。生产在跑，重扫时数字会略有出入；`manual` 车道的重等待计数（179 / 33 / 14）在 2026-12-16 的三次扫描里一致。
