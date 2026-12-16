@@ -190,7 +190,7 @@ export function detailFor(view, row) {
         title: row.title, context: "Leader " + (single(leader?.name) || "not chosen yet"),
         callout: s.needs ? { text: "! " + s.needs + (s.needs === 1 ? " task needs you" : " tasks need you") } : undefined,
         facts: [
-          { label: "Members", value: s.members + (s.working ? " · " + s.working + " Working" : "") + (s.waiting ? paint.notice(" · " + s.waiting + " Waiting") : "") },
+          { label: "Members", value: s.members + (s.working ? " · " + s.working + " Working" : "") },
           { label: "Tasks", value: s.queued + " Queued · " + s.delivered + " Delivered" },
           { label: "New in", value: paint.path(team?.createRoot || "") },
         ],

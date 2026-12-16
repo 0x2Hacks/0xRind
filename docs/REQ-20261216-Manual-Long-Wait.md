@@ -135,7 +135,7 @@ Limit: only tasks started in the current turn are switched (`origin_turn_id` aga
 
 After the switch the `on_exit` budget rule applies: 2 more timed-out waits and the wait is refused with a request to end the turn (which is now true).
 
-Estimated benefit (order of magnitude only): the 14 tasks waited on ≥60 min total 22.9 hours (a follow-up scan on 2026-12-16 12:22; 19.1% of the lane's 120 hours of waiting), of which 8.9 hours are beyond 60 minutes. With a 60-minute threshold, about 14 hours stay busy-waiting and about 8.9 hours become zero-interaction; at today's 300 s per hop that is about 107 fewer round trips over the sample period (8.9 × 12).
+Estimated benefit (order of magnitude only): the 14 tasks waited on ≥60 min total 22.9 hours (a follow-up scan on 2026-12-16 12:22; 19.1% of the lane's 120 hours of waiting), of which 8.9 hours are beyond 60 minutes. With a 60-minute threshold, about 14 hours stay busy-waiting and about 8.9 hours become zero-interaction; at today's 300 s per hop that is about 107 fewer round trips over the sample period (8.9 × 12). Counting timed-out waits only, it is 8.7 hours and about 104 round trips; the order of magnitude is the same.
 
 ### 5.4 Tier 3: automatic safety net
 
@@ -382,7 +382,7 @@ When the main area is under 90 columns (`DETAIL_AT`, agents-view.js `:13`), the 
 Side effects (worth knowing; each can be vetoed):
 
 - The top bar's `● 3 Working` does not follow the team row. The top bar counts `memberships.status === "Working"` itself (agents-view.js `:380`); it does not read `teamSummary`, and the status value is still `Working`. So in the frame across the threshold the top bar says `● 3 Working` and the team row says `● 2`: the first answers "how many members are still in a turn", the second "how many members are getting work done".
-- `teamSummary` has one more count, `waiting`. Today only the team panel's `Members` line shows it (`3 · 1 Working · 2 Waiting`, agents-detail.js `:193`), and that panel cannot be reached in the production interface (`view.entries` comes only from `entriesFor`, which has no team row), so the line is visible in tests only.
+- `teamSummary` has one more count, `waiting`, and nothing on screen shows it. The only place that lists `working` is the team panel's `Members` line, and that panel cannot be reached in the production interface (`view.entries` comes only from `entriesFor`, which has no team row), so a waiting count there would be visible in tests only; on 2026-12-16 it was decided not to show it. The count is used only to check the team row's `● N`.
 
 Known limits:
 
@@ -390,7 +390,7 @@ Known limits:
 - `session/replay` does not carry `long_wait_changed`. An observer that joins late sees nothing until the next hop (5 minutes at most).
 - The minutes do not tick between hops; they lag by at most one hop.
 - A member row shows the longest wait among that member's conversations; a member waiting in several conversations shows only the longest one.
-- The "≥60 min" of section 2 is 14 tasks by the scan's measure: the sum of every `wait` call's duration, including the last one that returned the result. The Runtime adds up timed-out waits only, so the real trigger set is at most 14.
+- The "≥60 min" of section 2 is 14 tasks by the scan's measure: the sum of every `wait` call's duration, including the last one that returned the result. The Runtime adds up timed-out waits only (`return_reason === "yield_timeout"`). Rescanned by that measure (section 9), all 14 tasks cross the line: 22.7 hours of timed-out waiting in total, and the other 0.2 hours are the waits that returned because the task had ended. The trigger set is these 14 tasks.
 
 ## 7. Verification
 
@@ -412,7 +412,7 @@ Done (2026-12-16, all through real entry points):
 
 Not done:
 
-- **Replaying history** was not done. The upper bound of the trigger set is the 14 tasks of section 2 (see the measure in section 6).
+- **Replaying history** was not done. Rescanned by the Runtime's measure, the trigger set is the 14 tasks of section 2 (see the measure in section 6).
 - **Rescan after shipping**: P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof.
 
 Environment note: the runtime's `http-proxy.test.js` case "routes via HTTP_PROXY and respects NO_PROXY" fails in this machine's shell, because the shell exports a lowercase `no_proxy=127.0.0.1,localhost,::1` and the test only clears uppercase `NO_PROXY`; it passes under `env -u no_proxy`. It is unrelated to this change.
@@ -426,6 +426,7 @@ Settled (2026-12-16):
 3. The clearing rules (5.2): a tool call that is not `task_control`, the turn ending and the task ending all clear it; only a `task_control wait` brings it back, lifted when requested and recomputed when its result arrives; the other `task_control` actions change nothing.
 4. `long_wait_changed` is on `OBSERVE_EVENTS`.
 5. Where the threshold is set: the `longWaitMs` construction option and `RIND_LONG_WAIT_MS`; production leaves it unset, which is 60 minutes.
+6. The team panel's `Members` line shows no waiting count (2026-12-16): that panel cannot be reached in the production interface, so the count would be visible in tests only.
 
 Still open:
 
@@ -442,4 +443,6 @@ Per task: the `bash` line gives the task id and the notify (default `on_exit`); 
 
 The total waiting time for ≥60 min comes from a follow-up scan (2026-12-16 12:22, UTC+8): the same session list and the same per-task measure, adding up the durations of a task's `wait` calls. In the `manual` lane the 14 tasks waited on ≥60 min total 22.9 hours, of which 8.9 hours are beyond 60 minutes; their final statuses are 10 completed, 2 timed out, 2 failed. The 9 `on_exit` tasks total 16.8 hours; all were started on 2026-12-12 or earlier, and all completed. In the same scan the `manual` tasks waited on ≥30 min are 33 tasks / 35.7 hours / 29.7%, matching section 2.
 
-Note that the `wait_ms` cap changed from 60 s to 300 s on 2026-12-15 18:37, so counts before and after are not comparable while durations are. Production is live, so a rescan drifts a little; the heavy-wait counts in the `manual` lane (179 / 33 / 14) matched across three scans on 2026-12-16.
+The numbers by the Runtime's measure come from a rescan on 2026-12-16 14:22 (UTC+8): same session list, same per-task measure, counting only `wait` calls whose `result.data.return_reason` is `"yield_timeout"`. All 14 `manual` tasks waited on ≥60 min cross the line, with 22.7 hours of timed-out waiting in total. The 9 `on_exit` tasks all cross it too, but they all predate `WAIT_TIMEOUT_BUDGET` (introduced on 2026-12-15 in `332f89fe`), under which an `on_exit` task can add up at most 10 minutes of timed-out waiting.
+
+Note that the `wait_ms` cap changed from 60 s to 300 s on 2026-12-15 18:37, so counts before and after are not comparable while durations are. Production is live, so a rescan drifts a little; the heavy-wait counts in the `manual` lane (179 / 33 / 14) matched across three scans on 2026-12-16, and the 14 (22.9 hours) matched again in the 14:22 rescan.

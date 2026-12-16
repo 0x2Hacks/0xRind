@@ -258,8 +258,6 @@ test("the detail panel says what is being waited on and that Rind only reports i
   const conversation = text(detailLines(view, view.entries.find(row => row.id === "s:r-api"), 46, 20));
   assert.match(conversation, /◔ Waiting 1h03/);
   assert.match(conversation, /after 13 timed-out waits/);
-  const team = text(detailLines(view, view.sidebar.find(row => row.kind === "team"), 46, 20));
-  assert.match(team, /Members[\s\S]*4 · 2 Working · 1 Waiting/);
   const lead = text(detailLines(view, view.entries.find(row => row.id === "m:lead"), 46, 20));
   assert.equal(lead.includes("◔"), false);
   assert.equal(lead.includes("timed-out"), false);
