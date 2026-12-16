@@ -1,6 +1,6 @@
 # RindTest：`notify=manual` 任务长等待问题归档与兜底方案（2026-12-16）
 
-> 状态：档 1（观察）已实现、已测试，随本文在 RindTest 仓库本地提交；未 push、未部署、未上线，上线另行决定。界面上的六项决定已在 2026-12-16 拍板，见第 6 节。档 2、档 3 未开始，相关段落仍是提案。
+> 状态：档 1（观察）已实现、已测试，随本文在 RindTest 仓库本地提交；未 push、未部署、未上线，上线另行决定。界面上的六项决定已在 2026-12-16 拍板，见第 6 节。档 2、档 3 未开始，相关段落仍是提案。深度验证三项里，第 1 项（三段接起来的全链路真实测试）已做，第 2、3 项未做，见第 7 节。
 
 ## 1. 问题
 
@@ -171,7 +171,7 @@
 | 主区 › 成员行 | `eval    Eval  ● Working · 1 task` | `eval    Eval  ◔ Waiting 1h00 · 1 task` |
 | 主区 › 会话行 | `● Run v1 acceptance once round-5 is live   Working    1h` | `◔ Run v1 acceptance once round-5 is li…   Waiting 1h00    1h`。末尾的 `1h` 仍是会话已运行时长 |
 | 主区 › Tasks 标签 | — | 不变 |
-| 右侧面板（选中该成员或该会话） | `● Working` | `◔ Waiting 1h50`；不加 callout；事实多一条 `Waiting`（命令，加一句超时了几跳）；一句提示「Rind only reports this and does not step in.」 |
+| 右侧面板（选中该成员或该会话） | `● Working` | `◔ Waiting 1h50`；不加 callout；事实多一条 `Waiting`（第一行是超时了几跳，后面是命令）；一句提示「Rind only reports this and does not step in.」 |
 | 左侧栏 › Background 页 | `● eval — Task: … · 2h` | `◔ eval — Task: … Waiting 1h50 · 2h` |
 | 帮助（`?`） | — | Status 一组多一行 `◔  Waiting on a task; resumes by itself` |
 | Manager 页、Independent 页 | `● Working` | 不变 |
@@ -254,8 +254,9 @@ Task
   is live
   Working
 Waiting
+  22 timed-out waits
   python3 wait_r3_gate.py
-  --bound-min 150 …
+  --bound-min 150
 Folder
   /w/eval
 Team
@@ -277,8 +278,9 @@ Task
   Run v1 acceptance once round-5
   is live
 Waiting
+  22 timed-out waits
   python3 wait_r3_gate.py
-  --bound-min 150 …
+  --bound-min 150
 Session
   r-eval
 Rind only reports this and does
@@ -407,13 +409,22 @@ in.
 3. **live 表**（`live-sessions.test.js`）：`long_wait_changed` 的分支与清理时机；`long_wait_changed` 加进了「每个 createLiveSessions 会响应的事件都是 observer 事件」那条既有测试的清单。
 4. **变异验证**（三次，各自让第 1 项的真实路径测试变红）：拿掉 `OBSERVE_EVENTS` 里的 `long_wait_changed`；让任意 `task_control` 的结果都触发重算；去掉「`wait` 发起时放回标签」。
 5. **agent-management**：没有逻辑改动，只加了一个可选类型字段。现有用例 127 项，126 过；失败的那条（`rind.test.js:273`，「a leader conversation delegates work and the delivery returns as its own turn」）在改动前的基线里就是失败的，与 live 表无关。
-6. **frontend-cli**（[agents-long-wait.test.js](../frontend-cli/test/agents-long-wait.test.js)，9 项）：阈值以下逐字不变，空报告和缺字段都回到原样；跨阈值后成员行、会话行、Background 行带 `longWait`，状态值与排序不变，`STATUS_FILTERS` 里没有 `Waiting`；团队行的 `● N` 排除「只是在等」的成员，其余字段逐项不变；Inbox 列表与整页逐字不变；顶栏逐字节不变；四种宽度（40 / 52 / 60 / 84 列）不越界；详情面板与图例。
-7. **回归数字**：runtime 181 项全过；frontend-cli 819 项，811 过、0 失败、8 取消（取消的 8 条是 `cli-input-actions` 里基线就有的 `cancelledByParent`；基线 802 过 + 8 取消）。
+6. **frontend-cli**（[agents-long-wait.test.js](../frontend-cli/test/agents-long-wait.test.js)，10 项）：阈值以下逐字不变，空报告和缺字段都回到原样；跨阈值后成员行、会话行、Background 行带 `longWait`，状态值与排序不变，`STATUS_FILTERS` 里没有 `Waiting`；团队行的 `● N` 排除「只是在等」的成员，其余字段逐项不变；Inbox 列表与整页逐字不变；顶栏逐字节不变；四种宽度（40 / 52 / 60 / 84 列）不越界；详情面板与图例；在 120 列终端给面板的宽度（29 格）下，计数独占一行、完整显示，长命令跟在后面、末尾截断。
+7. **回归数字**：runtime 181 项全过；frontend-cli 822 项，814 过、0 失败、8 取消（取消的 8 条是 `cli-input-actions` 里基线就有的 `cancelledByParent`；档 1 之前的基线 802 过 + 8 取消）。
+8. **三段接起来的全链路**（[agents-long-wait-e2e.test.js](../frontend-cli/test/agents-long-wait-e2e.test.js)，2 项；深度验证第 1 项）。第 1 项和第 6 项各测一段，这里把共享 Runtime、管理服务和 Agents 页面真实接在一起，没有一层是替身：真 `runAgentsPage` 跑在 harness 的虚拟终端上，管理服务是 harness 在临时 home 里起的那个，Runtime 是真的共享宿主（`RIND_LONG_WAIT_MS=1500`，模型真实的 1 s 等待在第二跳过阈值），模型是会真启动作业、真调用阻塞 `wait` 的 fixture（[fixture-provider.mjs](../runtime/test/helpers/fixture-provider.mjs)）。等了多久、何时报告，都由 Runtime 自己算。
+   - **页面一直开着**：两个成员各一个任务，Watcher 在等待循环里，Builder 真干活。成员行、会话行、详情面板、Background 页画 `◔ Waiting`；顶栏、侧栏、按键提示、Inbox 不画；团队行尾是 `● 1`（只有 Builder 在干活），顶栏同期是 `● 2 Working`，Builder 结束后分别是空和 `● 1 Working`；刷新后标签还在；面板里的计数随每一跳递增；作业结束后标签消失，两个任务都是 `done`；带报告的每一份快照里，成员和会话的状态仍是 `Working`；模型收到的全部请求里没有报告字段。
+   - **服务重启之后才开页面**：窗口按 agents-session.js 的真实顺序打开成员会话（`attachSession` → `sessionTools` → `session/create` → `bindSession`），留一段历史后关闭；一次 `rind send` 式的投递让会话在等待里过阈值；服务停掉再启动，Runtime 没动，对应守护进程在长等待期间被杀掉或替换。没有任何页面打开时，新服务已经知道报告、也知道成员在工作，时间早于下一次可能的新报告（一跳 6 s）；之后页面画出团队的第一帧就带 `◔`。
+   - 两条各约 15 s 和 8 s。单独连跑 13 轮（最后 6 轮是提交的版本），全过，stderr 没有一行输出。
+
+深度验证第 1 项查出并修掉了一处瑕疵。详情面板的 `Waiting` 事实里，「超时了几跳」在真实宽度下显示不全。面板给一条事实的值有行数上限，旧画法是命令在前、计数在后，上限 2 行；120 列的终端里面板 29 格、值区 27 格，命令超过 27 个字符就折行，计数那一行被挤掉。本文第 6 节原先的示例里，40 个字符的 `python3 wait_r3_gate.py --bound-min 150` 正好占满 2 行，计数已经不见了，行尾的 `…` 就是截断留下的，只是文字描述没跟着看。现在计数在前、独占一行（`22 timed-out waits`，5 位数也放得下），命令跟在后面、放不下时在末尾截断，上限 3 行；第 6 节的两处面板示例已按真实渲染更新。此前的面板测试用的是 46 格宽，命令也短，所以没暴露；现在第 6 项多了一条用例，固定 120 列终端的真实宽度和真实长命令。
+
+同一次测试的早期版本在 stderr 里间歇出现 `Cannot change a running session's execution configuration`。追到每一次配置写入之后确认不是产品问题：测试里的「窗口」用不带工具的客户端开会话，管理服务随后带着成员该有的工具来核对（`reconcile` → `session/replay`），Runtime 按设计拒绝在回合运行中改配置。真实的窗口一律先向服务要 `sessionTools` 再开会话，两边命令和参数相同，Runtime 走的是合并分支。测试已按真实顺序重写，报错不再出现。
 
 没做的：
 
 - **历史回放**没有做。按运行时口径重扫，触发集就是第 2 节的 14 个任务（口径见第 6 节）。
-- **上线后复扫**：P50、P90、「≥30 分钟占比」三个数不变，才算没破坏。档 1 不改模型看到的任何东西，这一条是保险，不是证明。
+- **中间刻度浸泡**（深度验证第 2 项：阈值 5 分钟、一跳 30 秒、约 1 小时）没有做。
+- **上线后复扫**（深度验证第 3 项）：P50、P90、「≥30 分钟占比」三个数不变，才算没破坏。档 1 不改模型看到的任何东西，这一条是保险，不是证明。
 
 环境说明：runtime 的 `http-proxy.test.js`「routes via HTTP_PROXY and respects NO_PROXY」在本机 shell 里会失败，原因是 shell 里有小写的 `no_proxy=127.0.0.1,localhost,::1`，而测试只清空大写的 `NO_PROXY`；在 `env -u no_proxy` 下通过。与本次改动无关。
 

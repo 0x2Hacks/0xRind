@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, readFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { startSharedServer } from "../dist/client/shared-server.js";
-import { configureFixtureHome } from "./helpers/fixture-provider.mjs";
+import { configureFixtureHome, startWaitLoopFixtureProvider, writeHeldJob } from "./helpers/fixture-provider.mjs";
 
 const REQUEST_TIMEOUT_MS = 60_000;
 
@@ -83,163 +83,14 @@ async function connectPeer(endpoint, token) {
   };
 }
 
-// An OpenAI-chat-compatible SSE fixture whose model behaves like the members in the
-// long-wait cases: it starts one bounded job with notify=manual, then collects the result
-// with blocking task_control waits. The prompt says what it does next: how many waits to make
-// (LOOP=n), whether it then moves on to other work (OTHER), whether it then waits again and
-// how many times (AGAIN=m), and whether it then lists its tasks through task_control (LIST);
-// a prompt with none of these gets a plain reply. Every decision is read off the conversation
-// itself, never off a request count, so each session is independent.
-async function startWaitLoopFixtureProvider({ script }) {
-  const seenRequests = [];
-  // When each request arrived: the observer only gets lifecycle events, so the model's own
-  // requests are the clock for what the member did and when.
-  const requestTimes = [];
-  const nextCall = msgs => {
-    const prompt = JSON.stringify(msgs.filter(m => m.role === "user"));
-    const waits = Number((/LOOP=(\d+)/.exec(prompt) || [])[1] || 0);
-    const again = Number((/AGAIN=(\d+)/.exec(prompt) || [])[1] || 0);
-    const movesOn = prompt.includes("OTHER");
-    const lists = prompt.includes("LIST");
-    if (waits === 0 && !movesOn) return null;
-    const calls = msgs
-      .filter(m => m.role === "assistant" && Array.isArray(m.tool_calls))
-      .flatMap(m => m.tool_calls);
-    const argsOf = call => {
-      try {
-        return JSON.parse(call.function?.arguments || "{}");
-      } catch {
-        return {};
-      }
-    };
-    const holds = calls.some(c => c.function?.name === "bash" && /HELD_JOB/.test(String(argsOf(c).command || "")));
-    const taskControls = calls.filter(c => c.function?.name === "task_control");
-    const waitsDone = taskControls.filter(c => argsOf(c).action === "wait").length;
-    const movedOn = calls.some(c => c.function?.name === "bash" && !/HELD_JOB/.test(String(argsOf(c).command || "")));
-    const listed = taskControls.some(c => argsOf(c).action === "list");
-    if (!holds) {
-      return {
-        id: "call-hold",
-        name: "bash",
-        arguments: {
-          command: `"${process.execPath.replace(/\\/g, "/")}" "${script.replace(/\\/g, "/")}"`,
-          yield_time_ms: 0,
-          notify: "manual",
-        },
-      };
-    }
-    if (waitsDone < waits || (movedOn && waitsDone < waits + again)) {
-      const taskId = (JSON.stringify(msgs.filter(m => m.role === "tool")).match(/task_[0-9a-f]{32}/) || [])[0];
-      return {
-        id: `call-wait-${waitsDone}`,
-        name: "task_control",
-        arguments: { action: "wait", task_id: taskId, wait_ms: 1000 },
-      };
-    }
-    if (movesOn && !movedOn) {
-      // Other work that takes over a second, so the turn is still running well after it began.
-      const seconds = 1.2;
-      return {
-        id: "call-other",
-        name: "bash",
-        arguments: {
-          command: `"${process.execPath.replace(/\\/g, "/")}" -e "setTimeout(() => console.log('moved on'), ${seconds * 1000})"`,
-        },
-      };
-    }
-    if (lists && !listed) {
-      return { id: "call-list", name: "task_control", arguments: { action: "list" } };
-    }
-    return null;
-  };
-  const server = http.createServer((req, res) => {
-    if (req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "fixture-fast" }, { id: "fixture-pro" }] }));
-      return;
-    }
-    let raw = "";
-    req.on("data", chunk => {
-      raw += chunk;
-    });
-    req.on("end", () => {
-      let body = {};
-      try {
-        body = JSON.parse(raw || "{}");
-      } catch {
-        body = {};
-      }
-      seenRequests.push(body);
-      requestTimes.push(Date.now());
-      const call = nextCall(Array.isArray(body.messages) ? body.messages : []);
-      res.writeHead(200, { "Content-Type": "text/event-stream" });
-      const chunk = payload =>
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, ...payload }] })}\n\n`);
-      const finish = reason => {
-        res.write(
-          `data: ${JSON.stringify({
-            choices: [{ index: 0, delta: {}, finish_reason: reason }],
-            usage: { prompt_tokens: 24, completion_tokens: 8, total_tokens: 32 },
-          })}\n\n`,
-        );
-        res.end("data: [DONE]\n\n");
-      };
-      if (call) {
-        chunk({
-          delta: {
-            tool_calls: [
-              {
-                index: 0,
-                id: call.id,
-                type: "function",
-                function: { name: call.name, arguments: JSON.stringify(call.arguments) },
-              },
-            ],
-          },
-          finish_reason: null,
-        });
-        finish("tool_calls");
-      } else {
-        chunk({ delta: { content: "Nothing more to do." }, finish_reason: null });
-        finish("stop");
-      }
-    });
-  });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  return {
-    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
-    seenRequests,
-    requestTimes,
-    async close() {
-      server.closeAllConnections?.();
-      await new Promise(resolve => server.close(resolve));
-    },
-  };
-}
-
 test("Shared Runtime: a member held in a wait loop, in a session no window has open, is reported to observers once its waits pass the long-wait threshold, stops being reported when it is no longer waiting, and is never told", async t => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-long-wait-"));
   const rindHome = path.join(tmp, "home");
   const workspace = path.join(tmp, "workspace");
-  const script = path.join(tmp, "HELD_JOB.mjs");
-  const signalFile = path.join(tmp, "held-done.txt");
+  // A bounded job that ends when its signal file appears.
+  const { script } = await writeHeldJob(path.join(tmp, "HELD_JOB.mjs"), path.join(tmp, "held-done.txt"));
   await mkdir(rindHome, { recursive: true });
   await mkdir(workspace, { recursive: true });
-  // A bounded job that ends when its signal file appears.
-  await writeFile(
-    script,
-    [
-      'import { existsSync } from "node:fs";',
-      `const doneFile = ${JSON.stringify(signalFile)};`,
-      "const timer = setInterval(() => {",
-      "  if (existsSync(doneFile)) {",
-      "    clearInterval(timer);",
-      "    process.exit(0);",
-      "  }",
-      "}, 25);",
-    ].join("\n"),
-    "utf8",
-  );
   const prevHome = process.env.RIND_HOME;
   const prevThreshold = process.env.RIND_LONG_WAIT_MS;
   process.env.RIND_HOME = rindHome;

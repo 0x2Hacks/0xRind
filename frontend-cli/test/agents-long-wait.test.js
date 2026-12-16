@@ -253,11 +253,11 @@ test("the detail panel says what is being waited on and that Rind only reports i
   const view = viewOf(snapshot, { kind: "team", teamId: "team", tab: "org" }, orgOf(snapshot));
   const member = text(detailLines(view, view.entries.find(row => row.id === "m:api"), 46, 20));
   assert.match(member, /◔ Waiting 1h03/);
-  assert.match(member, /Waiting  python3 wait_gate\.py[\s\S]*after 13 timed-out waits/);
+  assert.match(member, /Waiting  13 timed-out waits\n {9}python3 wait_gate\.py/, "how many waits timed out, then what is waited on");
   assert.match(member, /Rind only reports this and does not step in\.\s*Join the conversation to watch or step in\./);
   const conversation = text(detailLines(view, view.entries.find(row => row.id === "s:r-api"), 46, 20));
   assert.match(conversation, /◔ Waiting 1h03/);
-  assert.match(conversation, /after 13 timed-out waits/);
+  assert.match(conversation, /13 timed-out waits/);
   const lead = text(detailLines(view, view.entries.find(row => row.id === "m:lead"), 46, 20));
   assert.equal(lead.includes("◔"), false);
   assert.equal(lead.includes("timed-out"), false);
@@ -267,4 +267,33 @@ test("the detail panel says what is being waited on and that Rind only reports i
   const help = text(helpGroups().find(group => group.title === "Status").items.map(([glyph, label]) => glyph + " " + label));
   assert.match(help, /◔ Waiting on a task; resumes by itself/);
   assert.match(help, /● Working/, "● still means Working");
+});
+
+test("in the panel a 120-column terminal gives, the count stays whole on its own line and a long command is cut at its end, never ahead of the count", () => {
+  // What a real member waited on: a quoted interpreter and the script it runs, longer than the
+  // 27 cells the panel gives a value there. With the count after the command it was the count
+  // that disappeared.
+  const command = '"/usr/bin/node" "/tmp/rind-agents-long-wait-page-abc/fixture/HELD_JOB.mjs"';
+  const panel = (timedOut, width) => {
+    const snapshot = fixture();
+    snapshot.live.find(item => item.id === "r-api").longWait = [wait(63, timedOut, command)];
+    const view = viewOf(snapshot, { kind: "team", teamId: "team", tab: "org" }, orgOf(snapshot));
+    const lines = detailLines(view, view.entries.find(row => row.id === "m:api"), width, 27).map(stripAnsi);
+    // "Waiting" on a line of its own in a 29-cell panel; beside the value in a wider one.
+    const at = lines.findIndex(line => line.startsWith("Waiting"));
+    assert.ok(at >= 0, lines.join("\n"));
+    return { lines, at };
+  };
+  const narrow = panel(13, 29);
+  assert.deepEqual(narrow.lines.slice(narrow.at, narrow.at + 4), ["Waiting", "  13 timed-out waits", '  "/usr/bin/node"', '  "/tmp/rind-agents-long-wai…']);
+  assert.equal(narrow.lines[narrow.at + 4], "Folder", "what comes after the fact is unchanged");
+  // One wait, in the singular; a five-digit count still fits.
+  assert.equal(panel(1, 29).lines[panel(1, 29).at + 1], "  1 timed-out wait");
+  assert.equal(panel(12345, 29).lines[panel(12345, 29).at + 1], "  12345 timed-out waits");
+  // A wider panel puts the label beside the value: same order, same cut.
+  const wide = panel(13, 46);
+  assert.equal(wide.lines[wide.at], "Waiting  13 timed-out waits");
+  assert.equal(wide.lines[wide.at + 1], "         " + '"/usr/bin/node"');
+  assert.ok(wide.lines[wide.at + 2].startsWith("         ") && wide.lines[wide.at + 2].endsWith("…"), wide.lines[wide.at + 2]);
+  assert.equal(wide.lines[wide.at + 3], "Folder   /w/api");
 });

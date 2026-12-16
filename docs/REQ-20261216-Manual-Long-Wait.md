@@ -1,6 +1,6 @@
 # RindTest: Long Waits on `notify=manual` Tasks — Problem Archive and Safety Nets (2026-12-16)
 
-> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; not pushed, not deployed, not shipped — shipping is a separate decision. The six interface decisions were settled on 2026-12-16; see section 6. Tiers 2 and 3 have not started, and their sections are still proposals.
+> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; not pushed, not deployed, not shipped — shipping is a separate decision. The six interface decisions were settled on 2026-12-16; see section 6. Tiers 2 and 3 have not started, and their sections are still proposals. Of the three parts of deep verification, part 1 (the whole chain, real, all three parts together) is done and parts 2 and 3 are not; see section 7.
 
 ## 1. The problem
 
@@ -171,7 +171,7 @@ Below are renders of the repository's real `frontend-cli/lib` (the code in this 
 | Main area › member row | `eval    Eval  ● Working · 1 task` | `eval    Eval  ◔ Waiting 1h00 · 1 task` |
 | Main area › session row | `● Run v1 acceptance once round-5 is live   Working    1h` | `◔ Run v1 acceptance once round-5 is li…   Waiting 1h00    1h`. The trailing `1h` is still how long the conversation has been running |
 | Main area › Tasks tab | — | Unchanged |
-| Right panel (that member or session selected) | `● Working` | `◔ Waiting 1h50`; no callout; one more fact, `Waiting` (the command, and after how many timed-out hops); one hint, "Rind only reports this and does not step in." |
+| Right panel (that member or session selected) | `● Working` | `◔ Waiting 1h50`; no callout; one more fact, `Waiting` (how many waits have timed out on its first line, then the command); one hint, "Rind only reports this and does not step in." |
 | Left sidebar › Background page | `● eval — Task: … · 2h` | `◔ eval — Task: … Waiting 1h50 · 2h` |
 | Help (`?`) | — | One more line in the Status group, `◔  Waiting on a task; resumes by itself` |
 | Manager and Independent pages | `● Working` | Unchanged |
@@ -254,8 +254,9 @@ Task
   is live
   Working
 Waiting
+  22 timed-out waits
   python3 wait_r3_gate.py
-  --bound-min 150 …
+  --bound-min 150
 Folder
   /w/eval
 Team
@@ -277,8 +278,9 @@ Task
   Run v1 acceptance once round-5
   is live
 Waiting
+  22 timed-out waits
   python3 wait_r3_gate.py
-  --bound-min 150 …
+  --bound-min 150
 Session
   r-eval
 Rind only reports this and does
@@ -407,13 +409,22 @@ Done (2026-12-16, all through real entry points):
 3. **Live table** (`live-sessions.test.js`): the `long_wait_changed` branch and when it clears; `long_wait_changed` was added to the list of the existing test "every event createLiveSessions reacts to is an observer event".
 4. **Mutation checks** (three; each turns the real-path test of item 1 red): remove `long_wait_changed` from `OBSERVE_EVENTS`; let every `task_control` result recompute; drop "a requested wait lifts the label".
 5. **agent-management**: no logic change, only an optional type field. Of the existing 127 cases, 126 pass; the one that fails (`rind.test.js:273`, "a leader conversation delegates work and the delivery returns as its own turn") was already failing in the baseline before this change and has nothing to do with the live table.
-6. **frontend-cli** ([agents-long-wait.test.js](../frontend-cli/test/agents-long-wait.test.js), 9 cases): below the threshold nothing changes, and an empty report or a missing field returns every row to what it was; across it, member rows, session rows and Background rows carry `longWait`, with statuses and order unchanged and no `Waiting` in `STATUS_FILTERS`; the team row's `● N` leaves out a member that is only waiting, and every other field is unchanged item by item; the Inbox list and the whole Inbox page are unchanged; the top bar is unchanged byte for byte; four widths (40 / 52 / 60 / 84 columns) stay in bounds; the detail panel and the legend.
-7. **Regression numbers**: runtime 181 of 181 pass; frontend-cli 819 cases, 811 pass, 0 fail, 8 cancelled (the 8 are the `cancelledByParent` cases in `cli-input-actions` that the baseline already had; the baseline was 802 pass + 8 cancelled).
+6. **frontend-cli** ([agents-long-wait.test.js](../frontend-cli/test/agents-long-wait.test.js), 10 cases): below the threshold nothing changes, and an empty report or a missing field returns every row to what it was; across it, member rows, session rows and Background rows carry `longWait`, with statuses and order unchanged and no `Waiting` in `STATUS_FILTERS`; the team row's `● N` leaves out a member that is only waiting, and every other field is unchanged item by item; the Inbox list and the whole Inbox page are unchanged; the top bar is unchanged byte for byte; four widths (40 / 52 / 60 / 84 columns) stay in bounds; the detail panel and the legend; in the width a 120-column terminal gives the panel (29 cells), the count has a line of its own and stays whole, and a long command follows it and is cut at its end.
+7. **Regression numbers**: runtime 181 of 181 pass; frontend-cli 822 cases, 814 pass, 0 fail, 8 cancelled (the 8 are the `cancelledByParent` cases in `cli-input-actions` that the baseline already had; the baseline before Tier 1 was 802 pass + 8 cancelled).
+8. **The whole chain, all three parts together** ([agents-long-wait-e2e.test.js](../frontend-cli/test/agents-long-wait-e2e.test.js), 2 cases; deep verification, part 1). Items 1 and 6 each test one part. Here the shared Runtime, the management service and the Agents page are real and joined, with no stand-in at any layer: the real `runAgentsPage` on the harness's virtual terminal, the management service the harness starts in a temporary home, a real shared host (`RIND_LONG_WAIT_MS=1500`, so the model's real 1 s waits cross the threshold on the second hop), and a fixture model that really starts a job and really calls blocking `wait` ([fixture-provider.mjs](../runtime/test/helpers/fixture-provider.mjs)). How long was waited and when it is reported are the Runtime's own arithmetic.
+   - **The page is open the whole time**: two members with a task each, Watcher in a wait loop and Builder really working. The member row, the conversation row, the panel and the Background page draw `◔ Waiting`; the top bar, the sidebar, the key hints and the Inbox do not; the team row ends in `● 1` (only Builder is working) while the top bar says `● 2 Working`, and after Builder is done they are empty and `● 1 Working`; the label survives a refresh; the count in the panel grows with every hop; when the job ends the label goes and both tasks are `done`; in every snapshot that carried the report, the member's and the conversation's status is still `Working`; none of the requests the model received carries a report field.
+   - **The page is opened after the service was started again**: a window opens the member's conversation in the real order of agents-session.js (`attachSession` → `sessionTools` → `session/create` → `bindSession`), gives it a history and closes; a delivery the way `rind send` makes one has the conversation cross the threshold inside a wait; the service stops and starts again while the Runtime is untouched, which is what happens when the daemon is killed or replaced under a long wait. With no page open, the new service already knows the report and that the member is working, earlier than the next report could arrive (one hop is 6 s); the page's first frame that shows the team already carries `◔`.
+   - The two take about 15 s and 8 s. Run on their own 13 times in a row (the last 6 with the committed version): all pass, with not one line on stderr.
+
+Deep verification, part 1, found one defect, and it is fixed. In the panel's `Waiting` fact, the count of timed-out waits did not fit at real widths. The panel caps the lines a fact's value may take; the old drawing put the command first and the count last, with a cap of 2. In a 120-column terminal the panel is 29 cells wide and gives a value 27, so any command longer than 27 characters wraps and pushes the count's line out. In this document's own example in section 6, the 40-character `python3 wait_r3_gate.py --bound-min 150` took exactly 2 lines, the count was already gone, and the trailing `…` was what the cut left behind; only the prose never caught up with it. Now the count comes first, on a line of its own (`22 timed-out waits`; five digits still fit), the command follows and is cut at its end when it does not fit, and the cap is 3; both panel examples in section 6 are updated from the real render. The earlier panel test used a 46-cell panel and a short command, which is why it never showed; item 6 now has a case that pins the real width a 120-column terminal gives and a real, long command.
+
+An early version of the same test now and then printed `Cannot change a running session's execution configuration` on stderr. Tracing every write of a session's configuration showed it is not a product defect: the test's "window" opened the conversation with a client that brought no tools, and the management service then checked on it with the member's tools (`reconcile` → `session/replay`), which the Runtime by design refuses while a turn is running. A real window always asks the service for `sessionTools` before it opens a conversation; the two have the same command and arguments, and the Runtime takes the branch that merges them. The test was rewritten in the real order, and the message is gone.
 
 Not done:
 
 - **Replaying history** was not done. Rescanned by the Runtime's measure, the trigger set is the 14 tasks of section 2 (see the measure in section 6).
-- **Rescan after shipping**: P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof.
+- **A soak at the middle scale** (deep verification, part 2: a 5-minute threshold, 30-second hops, about an hour) was not done.
+- **Rescan after shipping** (deep verification, part 3): P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof.
 
 Environment note: the runtime's `http-proxy.test.js` case "routes via HTTP_PROXY and respects NO_PROXY" fails in this machine's shell, because the shell exports a lowercase `no_proxy=127.0.0.1,localhost,::1` and the test only clears uppercase `NO_PROXY`; it passes under `env -u no_proxy`. It is unrelated to this change.
 

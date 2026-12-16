@@ -2,6 +2,25 @@ import { writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 
+// Writes a bounded job that ends once the file at `doneFile` exists, and names the two.
+export async function writeHeldJob(script, doneFile) {
+  await writeFile(
+    script,
+    [
+      'import { existsSync } from "node:fs";',
+      `const doneFile = ${JSON.stringify(doneFile)};`,
+      "const timer = setInterval(() => {",
+      "  if (existsSync(doneFile)) {",
+      "    clearInterval(timer);",
+      "    process.exit(0);",
+      "  }",
+      "}, 25);",
+    ].join("\n"),
+    "utf8",
+  );
+  return { script, doneFile };
+}
+
 // Writes the settings/auth/provider files that point a RIND_HOME at a fixture
 // provider served on `baseUrl` (an OpenAI-chat-compatible SSE endpoint).
 export async function configureFixtureHome(rindHome, baseUrl) {
@@ -123,6 +142,186 @@ export async function startQuestionFixtureProvider({ questionAtRequest = 1 } = {
     baseUrl,
     seenRequests,
     async close() {
+      server.closeAllConnections?.();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+// An OpenAI-chat-compatible SSE fixture whose model behaves like the members in the
+// long-wait cases: it starts one bounded job with notify=manual (the script at `script`),
+// then collects the result with blocking task_control waits. The prompt says what it
+// does next: how many waits to make at most (LOOP=n) and how long each one blocks before
+// it times out (HOP=ms, 1000 unless said; a wait that returns because the job ended is the
+// last), whether it then moves on to other work (OTHER),
+// whether it then waits again and how many times (AGAIN=m), whether it then lists its
+// tasks through task_control (LIST), and whether it finishes with a delivery report
+// (REPORT). WORK=s is a member that only works: its first reply comes s seconds later,
+// as a model that thinks for that long. A prompt with none of LOOP, OTHER and WORK gets
+// a plain reply at once. Every decision is read off the conversation itself, never off a
+// request count, so each session is independent.
+export async function startWaitLoopFixtureProvider({ script }) {
+  const seenRequests = [];
+  // When each request arrived: the observer only gets lifecycle events, so the model's own
+  // requests are the clock for what the member did and when.
+  const requestTimes = [];
+  // Replies a WORK member is still waiting for, so that closing the fixture ends them.
+  const thinking = new Set();
+  const plan = msgs => {
+    const prompt = JSON.stringify(msgs.filter(m => m.role === "user"));
+    const count = name => Number(new RegExp(name + "=(\\d+)").exec(prompt)?.[1] || 0);
+    return {
+      waits: count("LOOP"),
+      again: count("AGAIN"),
+      hop: count("HOP") || 1000,
+      work: count("WORK"),
+      movesOn: prompt.includes("OTHER"),
+      lists: prompt.includes("LIST"),
+      reports: prompt.includes("REPORT"),
+    };
+  };
+  const nextCall = (msgs, { waits, again, hop, movesOn, lists, reports, work }) => {
+    if (waits === 0 && !movesOn && !work) return null;
+    const calls = msgs
+      .filter(m => m.role === "assistant" && Array.isArray(m.tool_calls))
+      .flatMap(m => m.tool_calls);
+    const argsOf = call => {
+      try {
+        return JSON.parse(call.function?.arguments || "{}");
+      } catch {
+        return {};
+      }
+    };
+    const holds = calls.some(c => c.function?.name === "bash" && /HELD_JOB/.test(String(argsOf(c).command || "")));
+    const taskControls = calls.filter(c => c.function?.name === "task_control");
+    const waitsDone = taskControls.filter(c => argsOf(c).action === "wait").length;
+    const movedOn = calls.some(c => c.function?.name === "bash" && !/HELD_JOB/.test(String(argsOf(c).command || "")));
+    const listed = taskControls.some(c => argsOf(c).action === "list");
+    // What the waits got back. Once a wait returned because the job ended, the member waits
+    // no more, whatever the count left.
+    const jobEnded = msgs
+      .filter(m => m.role === "tool")
+      .some(m => /"return_reason":"(finished|cancelled)"/.test(String(typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")).replace(/\\/g, "")));
+    if (!work) {
+      if (!holds) {
+        return {
+          id: "call-hold",
+          name: "bash",
+          arguments: {
+            command: `"${process.execPath.replace(/\\/g, "/")}" "${script.replace(/\\/g, "/")}"`,
+            yield_time_ms: 0,
+            notify: "manual",
+          },
+        };
+      }
+      if (!jobEnded && (waitsDone < waits || (movedOn && waitsDone < waits + again))) {
+        const taskId = (JSON.stringify(msgs.filter(m => m.role === "tool")).match(/task_[0-9a-f]{32}/) || [])[0];
+        return {
+          id: `call-wait-${waitsDone}`,
+          name: "task_control",
+          arguments: { action: "wait", task_id: taskId, wait_ms: hop },
+        };
+      }
+      if (movesOn && !movedOn) {
+        // Other work that takes over a second, so the turn is still running well after it began.
+        const seconds = 1.2;
+        return {
+          id: "call-other",
+          name: "bash",
+          arguments: {
+            command: `"${process.execPath.replace(/\\/g, "/")}" -e "setTimeout(() => console.log('moved on'), ${seconds * 1000})"`,
+          },
+        };
+      }
+      if (lists && !listed) {
+        return { id: "call-list", name: "task_control", arguments: { action: "list" } };
+      }
+    }
+    if (reports && !calls.some(c => c.function?.name === "report")) {
+      return {
+        id: "call-report",
+        name: "report",
+        arguments: { outcome: "The job finished.", summary: "Waited for the job to end and collected its result.", evidence: ["The wait returned once the job exited."] },
+      };
+    }
+    return null;
+  };
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "fixture-fast" }, { id: "fixture-pro" }] }));
+      return;
+    }
+    let raw = "";
+    req.on("data", chunk => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        body = {};
+      }
+      seenRequests.push(body);
+      requestTimes.push(Date.now());
+      const msgs = Array.isArray(body.messages) ? body.messages : [];
+      const asked = plan(msgs);
+      const call = nextCall(msgs, asked);
+      const answer = () => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = payload =>
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, ...payload }] })}\n\n`);
+        const finish = reason => {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ index: 0, delta: {}, finish_reason: reason }],
+              usage: { prompt_tokens: 24, completion_tokens: 8, total_tokens: 32 },
+            })}\n\n`,
+          );
+          res.end("data: [DONE]\n\n");
+        };
+        if (call) {
+          chunk({
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: call.id,
+                  type: "function",
+                  function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+                },
+              ],
+            },
+            finish_reason: null,
+          });
+          finish("tool_calls");
+        } else {
+          chunk({ delta: { content: "Nothing more to do." }, finish_reason: null });
+          finish("stop");
+        }
+      };
+      // A member that only works answers its first request once it has thought that long.
+      if (asked.work && !msgs.some(m => m.role === "assistant")) {
+        const timer = setTimeout(() => {
+          thinking.delete(timer);
+          answer();
+        }, asked.work * 1000);
+        thinking.add(timer);
+        return;
+      }
+      answer();
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    seenRequests,
+    requestTimes,
+    async close() {
+      for (const timer of thinking) clearTimeout(timer);
+      thinking.clear();
       server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
     },

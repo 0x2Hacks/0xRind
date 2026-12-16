@@ -13,8 +13,11 @@ import { removeRindHome } from "./rind-home.js";
 export async function harness({ columns = 120, rows = 30, prefix }) {
   const home = await mkdtemp(path.join(os.tmpdir(), prefix));
   const launch = { home, repoRoot: fileURLToPath(new URL("../../..", import.meta.url)) };
-  const server = await startServer(launch);
-  const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
+  const connect = async () => {
+    const server = await startServer(launch);
+    return { server, client: await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() }) };
+  };
+  let { server, client } = await connect();
   const input = createVirtualInput(), output = createVirtualOutput({ columns, rows });
   const screen = () => output.getViewport().join("\n");
   const visible = async text => {
@@ -26,11 +29,16 @@ export async function harness({ columns = 120, rows = 30, prefix }) {
     assert.fail("Expected " + text + "\n" + screen());
   };
   const settle = () => new Promise(resolve => setTimeout(resolve, 80));
+  // The service ends and is started again on the same home, with its state kept, as after a
+  // kill or a replacement. What it hosts in the Runtime is not the service's to stop.
+  // h.client is always the client of the service running now.
+  const stopService = async () => { client.close(); await server.close(); };
+  const startService = async () => { ({ server, client } = await connect()); return client; };
   const cleanup = async () => {
     client.close(); await server.close();
     await removeRindHome(home);
   };
-  return { home, launch, client, input, output, screen, visible, settle, cleanup, key: sequence => input.send(sequence), paste: text => input.send("\x1b[200~" + text + "\x1b[201~") };
+  return { home, launch, get client() { return client; }, stopService, startService, input, output, screen, visible, settle, cleanup, key: sequence => input.send(sequence), paste: text => input.send("\x1b[200~" + text + "\x1b[201~") };
 }
 export async function waitFor(check, label) {
   for (let i = 0; i < 150; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 20)); }

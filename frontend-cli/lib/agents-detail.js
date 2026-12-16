@@ -13,7 +13,11 @@ const byId = (items, id) => items.find(item => item.id === id);
 // one thing worth knowing. Reported, not acted on: stepping in is the person's call.
 const WAIT_GLYPH = "◔";
 const waitState = longWait => paint.notice(WAIT_GLYPH + " Waiting " + waitLabel(longWait.waited_ms));
-const waitFact = longWait => ({ label: "Waiting", value: [single(longWait.command), paint.dim("after " + longWait.timed_out_waits + " timed-out wait" + (longWait.timed_out_waits === 1 ? "" : "s"))], lines: 2 });
+// The count leads, on one line of its own. In a 120-column terminal the panel is 29 cells wide
+// and gives a fact's value 27, so most real commands wrap; with the count last it was what got
+// cut (a 40-character command was enough). The command follows in what is left and is cut at
+// its end instead.
+const waitFact = longWait => ({ label: "Waiting", value: [paint.dim(longWait.timed_out_waits + " timed-out wait" + (longWait.timed_out_waits === 1 ? "" : "s")), single(longWait.command)], lines: 3 });
 const WAIT_NOTE = "Rind only reports this and does not step in. Join the conversation to watch or step in.";
 
 const SESSION_SOURCES = { session: "this conversation", folder: "folder default", main_repository: "main repository", settings: "settings.json" };
