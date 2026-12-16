@@ -197,11 +197,13 @@ export async function startWaitLoopFixtureProvider({ script }) {
     const waitsDone = taskControls.filter(c => argsOf(c).action === "wait").length;
     const movedOn = calls.some(c => c.function?.name === "bash" && !/HELD_JOB/.test(String(argsOf(c).command || "")));
     const listed = taskControls.some(c => argsOf(c).action === "list");
-    // What the waits got back. Once a wait returned because the job ended, the member waits
-    // no more, whatever the count left.
-    const jobEnded = msgs
-      .filter(m => m.role === "tool")
-      .some(m => /"return_reason":"(finished|cancelled)"/.test(String(typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")).replace(/\\/g, "")));
+    // What the waits got back. A wait shows the model the job's output and, while the job runs,
+    // a line saying the command is still running (result-normalizer.ts); once a wait came back
+    // without that line the job has ended, and the member waits no more, whatever the count
+    // left. The Runtime's own reason for a wait's return is not something the model is shown.
+    const shown = m => String(typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")).replace(/\\/g, "");
+    const waitResults = msgs.filter(m => m.role === "tool" && /^call-wait-\d+$/.test(String(m.tool_call_id || "")));
+    const jobEnded = waitResults.some(m => !/^Command is still running as task/.test(shown(m)));
     if (!work) {
       if (!holds) {
         return {

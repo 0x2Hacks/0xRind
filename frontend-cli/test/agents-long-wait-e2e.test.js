@@ -7,15 +7,19 @@
 // the label goes once the wait is over, and the model is never told. A page opened after the
 // report shows it at once, also when the service was started again in between and knows the
 // report from nothing but the Runtime's list.
+// A third case, skipped unless RIND_LONG_WAIT_SOAK=1, runs the same chain for a quarter of an
+// hour at a slower pace (7 s hops, a 90 s threshold, 120 timed-out waits) and checks every
+// report, the minutes on the screen and what the processes hold on to.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { connectClient } from "../../agent-management/dist/client.js";
 import { managementPaths } from "../../agent-management/dist/paths.js";
 import { startSharedServer } from "../../runtime/dist/client/shared-server.js";
-import { connectSharedRuntime, createSharedRuntimeClient } from "../../runtime/dist/client/shared-runtime.js";
+import { connectSharedRuntime, createSharedRuntimeClient, sharedRuntimePaths } from "../../runtime/dist/client/shared-runtime.js";
 import { configureFixtureHome, startWaitLoopFixtureProvider, writeHeldJob } from "../../runtime/test/helpers/fixture-provider.mjs";
 import { runAgentsPage } from "../lib/agents-page.js";
 import { stripAnsi } from "../lib/text-width.js";
@@ -40,9 +44,9 @@ async function until(check, what, timeoutMs = 30_000) {
 // a held job the test ends by writing a file. The Runtime's threshold is read from the
 // environment by the worker, whoever starts it, and this process must take the harness's
 // home for its own: both are set here and put back when the test ends.
-async function setup(t, prefix) {
+async function setup(t, prefix, threshold = THRESHOLD_MS) {
   const previous = { home: process.env.RIND_HOME, threshold: process.env.RIND_LONG_WAIT_MS };
-  process.env.RIND_LONG_WAIT_MS = THRESHOLD_MS;
+  process.env.RIND_LONG_WAIT_MS = threshold;
   const h = await harness({ prefix });
   process.env.RIND_HOME = h.home;
   const files = path.join(h.home, "fixture");
@@ -348,4 +352,156 @@ test("a member already past the threshold is ◔ Waiting from the first frame of
   assert.equal(badge(teamRow(rest.side, "Ops")).startsWith("●"), false, "no ● on the team row once nothing works");
   assert.ok(fixture.seenRequests.length >= 4, `the fixture answered every completion (${fixture.seenRequests.length})`);
   neverTold(fixture);
+});
+
+// Not in the default run: a quarter of an hour of real time. RIND_LONG_WAIT_SOAK=1 turns it
+// on. Started with --expose-gc, its footprint numbers are taken after a collection.
+const SOAK = process.env.RIND_LONG_WAIT_SOAK ? false : "set RIND_LONG_WAIT_SOAK=1: it takes about 15 minutes of real time";
+
+test("at a slower pace, over more hops than all but the extreme real cases, every report reaches the screen, the minutes follow the waits and nothing accumulates", { timeout: 26 * 60_000, skip: SOAK }, async t => {
+  // Thirteen 7 s hops cross a 90 s threshold, and minute boundaries fall between hops, as
+  // they do for real. 120 hops is beyond the 99th percentile of real tasks (48 waits) and
+  // five times the 2026-12-15 case (25).
+  const HOP_MS = 7000, THRESHOLD_MS = 90_000, HOPS = 120;
+  const { h, fixture, job, stops } = await setup(t, "rind-agents-long-wait-soak-", String(THRESHOLD_MS));
+  const paths = managementPaths(h.home);
+  const snapshots = [];
+  const recorder = await connectClient({ endpoint: paths.endpoint, token: (await readFile(paths.token, "utf8")).trim(), onSnapshot: snapshot => snapshots.push(snapshot) });
+  await recorder.request("subscribe", {});
+  stops.push(async () => recorder.close());
+  const last = () => snapshots.at(-1);
+  const team = await h.client.request("createTeam", { name: "Ops" });
+  const watcher = await h.client.request("createWorkspace", { teamId: team.id, name: "Watcher" });
+  // What the processes hold on to: this one, which runs the page and the service, and the
+  // Runtime's two, the host and its worker, by the pids the host writes to its record. Linux
+  // only; without /proc it is null and nothing is said about the Runtime's size. This
+  // process's heap is reported, never asserted: the test itself keeps every request the model
+  // made with all of its history, which grows with the square of the hops, and that is kept
+  // next to it as `keptKb`.
+  const residentKb = async pid => Number(/VmRSS:\s+(\d+)/.exec(await readFile(`/proc/${pid}/status`, "utf8").catch(() => ""))?.[1] || 0);
+  const runtimeRss = async () => {
+    const record = await readFile(sharedRuntimePaths(h.home).record, "utf8").then(JSON.parse).catch(() => null);
+    const sizes = await Promise.all([record?.pid, record?.workerPid].filter(Boolean).map(residentKb));
+    return sizes.length && sizes.every(kb => kb > 0) ? sizes.reduce((sum, kb) => sum + kb, 0) : null;
+  };
+  const keptKb = () => Math.round((Buffer.byteLength(JSON.stringify(fixture.seenRequests)) + Buffer.byteLength(JSON.stringify(snapshots))) / 1024);
+  const footprint = async label => {
+    for (let i = 0; i < 3 && global.gc; i++) { global.gc(); await sleep(40); }
+    return { label, collected: Boolean(global.gc), heapKb: Math.round(process.memoryUsage().heapUsed / 1024), keptKb: keptKb(), handles: process._getActiveHandles().length, requests: process._getActiveRequests().length, runtimeRssKb: await runtimeRss() };
+  };
+
+  openPage(h, stops, { initialTeamId: team.id });
+  await showing(h, value => parts(value).list.includes("Watcher"), "the team page");
+  await selectRow(h, memberRow("Watcher"), "Watcher's row");
+  await h.client.request("assignTask", { teamId: team.id, assigneeAgentId: watcher.id, brief: "Hold the job and wait for it. LOOP=200 HOP=" + HOP_MS + " REPORT", start: true });
+  const sessionId = await until(() => liveOf(last(), watcher.id)?.id, "the Runtime to list the conversation");
+  // The Runtime's own reports, each with the moment it reached an observer. Attached once the
+  // Runtime is up and well before the first report, which comes thirteen hops in.
+  const reports = [];
+  const peer = await connectSharedRuntime({ rindHome: h.home, start: false, onMessage: message => { if (message?.event?.type === "long_wait_changed") reports.push({ at: Date.now(), sessionId: message.event.session_id, waits: message.event.long_wait }); } });
+  stops.push(() => peer.close());
+  await peer.request("runtime/observe", {});
+
+  // The screen from here on, kept as it first shows each state: the minutes on the member's
+  // row and the count in the panel. Sampled until the panel has counted HOPS waits, with a
+  // footprint taken after the first report, halfway, and at the end.
+  const waitsOf = value => Number(/(\d+) timed-out waits?/.exec(flat(parts(value).panel))?.[1]);
+  const screen = [], marks = [];
+  const due = [1, HOPS / 2, HOPS], names = ["after the first report", "halfway", "after " + HOPS + " reports"];
+  let previous = "";
+  const deadline = Date.now() + 24 * 60_000;
+  while (Date.now() < deadline) {
+    const value = await frame(h);
+    const row = /Watcher[^\n]*◔ Waiting (\d+)m/.exec(parts(value).list);
+    const said = row ? waitsOf(value) : 0;
+    const state = row ? row[1] + "m/" + said : "none";
+    if (state !== previous) { screen.push({ at: Date.now(), minutes: row ? Number(row[1]) : null, count: row ? said : null }); previous = state; }
+    if (marks.length < due.length && said >= due[marks.length]) marks.push(await footprint(names[marks.length]));
+    if (said >= HOPS) break;
+    await sleep(100);
+  }
+  const shown = screen.filter(state => state.count !== null);
+  assert.equal(shown.at(-1)?.count, HOPS, "the screen counted " + HOPS + " waits; it counted " + shown.at(-1)?.count + " in " + Math.round((Date.now() - (shown[0]?.at || Date.now())) / 1000) + " s");
+
+  // The job ends while the member sits in a wait: the wait returns, the member reports, and
+  // the label goes.
+  await writeFile(job.doneFile, "1", "utf8");
+  await showing(h, value => !value.includes("◔"), "◔ to leave the team page");
+  const settled = await until(() => { const snapshot = last(); return snapshot.runs.length >= 1 && snapshot.runs.every(run => !["starting", "running"].includes(run.status)) && liveOf(snapshot, watcher.id)?.turn === "idle" && snapshot; }, "the task to finish and the turn to end");
+
+  // 1) What the Runtime reported: one task, one report after each timed-out wait from the
+  //    thirteenth on, and its count of time never far from the clock: each wait counted at its
+  //    length, and between two reports nothing passed but the model's turn.
+  const mine = reports.filter(report => report.sessionId === sessionId);
+  const filled = mine.filter(report => report.waits.length > 0);
+  const firstHop = Math.ceil(THRESHOLD_MS / HOP_MS);
+  const hops = filled.map(report => report.waits[0].timed_out_waits);
+  const waited = filled.map(report => report.waits[0].waited_ms);
+  assert.equal(hops.length, HOPS - firstHop + 1, "as many reports as timed-out waits past the threshold");
+  assert.deepEqual(filled.map(report => report.waits.length), hops.map(() => 1), "one task is waited on, and the report never grows");
+  assert.deepEqual(hops, hops.map((_, index) => firstHop + index), "one report after each timed-out wait: none missing, none twice");
+  assert.ok(waited[0] >= THRESHOLD_MS && waited[0] < THRESHOLD_MS + HOP_MS + 3000, `the first report came with ${waited[0]} ms waited`);
+  let slowestTurn = 0;
+  for (let index = 1; index < filled.length; index++) {
+    const counted = waited[index] - waited[index - 1], seen = filled[index].at - filled[index - 1].at;
+    assert.ok(counted >= HOP_MS && counted <= HOP_MS + 3000, `hop ${hops[index]}: the Runtime counted ${counted} ms for a ${HOP_MS} ms wait`);
+    // The model's turn between two waits, with the slack of when each report was delivered.
+    assert.ok(seen - counted >= -1500 && seen - counted <= 3000, `hop ${hops[index]}: ${seen} ms passed between the reports for ${counted} ms of wait`);
+    slowestTurn = Math.max(slowestTurn, seen - counted);
+  }
+  const outsideTheWaits = (filled.at(-1).at - filled[0].at) - (waited.at(-1) - waited[0]);
+  assert.equal(mine.at(-1)?.waits.length, 0, "the last report clears it");
+
+  // 2) What the screen showed: every report, as the next count, with the minutes the Runtime
+  //    waited; nothing before the first report, and nothing between reports.
+  assert.deepEqual(shown.map(state => state.count), hops, "every report reached the screen as the next count, in order, and nothing else changed the screen");
+  assert.deepEqual(shown.map(state => state.minutes), waited.map(ms => Math.floor(ms / 60000)), "the minutes on the row are the Runtime's waited time in whole minutes");
+  assert.ok(shown[0].at >= filled[0].at - 200, "nothing was drawn before the first report");
+  const lag = shown.map((state, index) => state.at - filled[index].at);
+  assert.ok(lag.every(ms => ms >= -200 && ms <= 2000), `every report was on screen within 2 s of reaching the Runtime's observer; the slowest took ${Math.max(...lag)} ms`);
+  const changes = shown.flatMap((state, index) => index === 0 || state.minutes !== shown[index - 1].minutes ? [index] : []);
+  const hopsPerMinute = changes.slice(1).map((change, index) => change - changes[index]);
+  assert.ok(new Set(hopsPerMinute).size >= 2, "minute boundaries fell both on a hop and between hops: " + hopsPerMinute.join(","));
+  assert.ok(shown.at(-1).minutes >= 12, `the minutes climbed to ${shown.at(-1).minutes}m`);
+  const after = parts(await showing(h, value => !/Working/.test(parts(value).top), "the top bar to count nobody"));
+  assert.equal(count(after.list + after.panel, "◔"), 0, "nothing is waiting once the job is done");
+  assert.doesNotMatch(after.top, /Working/);
+
+  // 3) What the service passed on, and that the member stayed Working the whole way.
+  const pushed = snapshots.filter(snapshot => liveOf(snapshot, watcher.id)?.longWait?.length);
+  assert.deepEqual([...new Set(pushed.map(snapshot => liveOf(snapshot, watcher.id).longWait[0].timed_out_waits))], hops, "the service passed every report on");
+  for (const snapshot of pushed) {
+    assert.equal(snapshot.memberships.find(member => member.agentId === watcher.id)?.status, "Working");
+    assert.equal(snapshot.sessions.find(item => item.agentId === watcher.id && item.runtimeSessionId)?.status, "Working");
+  }
+  assert.equal(liveOf(settled, watcher.id)?.longWait ?? null, null, "the report is withdrawn");
+  assert.equal(settled.memberships.find(member => member.agentId === watcher.id)?.status, "Idle");
+  assert.deepEqual(settled.tasks.map(task => task.status), ["done"]);
+
+  // 4) The model: as many waits timed out as the Runtime counted, one more came back at once
+  //    because the job had ended, and it was never told. A wait shows the model the job's
+  //    output and, while the job runs, a line saying the command is still running; nothing
+  //    once it is not. Each result is read as it first appeared in a request.
+  const shownToModel = new Map();
+  for (const request of fixture.seenRequests) {
+    for (const message of request.messages) {
+      if (message.role === "tool" && /^call-/.test(message.tool_call_id || "") && !shownToModel.has(message.tool_call_id)) shownToModel.set(message.tool_call_id, String(message.content ?? ""));
+    }
+  }
+  const waitsShown = [...shownToModel].filter(([id]) => /^call-wait-\d+$/.test(id)).map(([, content]) => content);
+  assert.equal(waitsShown.length, HOPS + 1, "as many waits as timed out, and one more, which came back at once");
+  assert.deepEqual(waitsShown.map(content => /^Command is still running as task/.test(content)), Array(HOPS).fill(true).concat(false), "each timed-out wait showed the model the command still running; the one after showed nothing running, and no wait followed it");
+  assert.ok(shownToModel.has("call-hold") && shownToModel.has("call-report"), "the member held the job once and reported once");
+  assert.equal([...shownToModel.keys()].at(-1), "call-report", "the report was its last call");
+  neverTold(fixture);
+
+  // 5) What the processes held on to from the first report to the last. Asserted: this
+  //    process's handles and requests, which no record of the test's can inflate, and the
+  //    Runtime's resident size, a process of its own. This process's heap is only reported,
+  //    next to what the test itself kept.
+  assert.equal(marks.length, 3, "three footprints were taken");
+  const [first, half, end] = marks;
+  t.diagnostic("report to screen, fastest and slowest: " + Math.min(...lag) + " ms, " + Math.max(...lag) + " ms; the slowest turn between two waits " + slowestTurn + " ms, " + outsideTheWaits + " ms of the " + Math.round((waited.at(-1) - waited[0]) / 1000) + " s of waiting in all; footprint " + JSON.stringify(marks));
+  assert.ok(end.handles <= first.handles + 2 && end.requests <= first.requests + 2, `handles ${first.handles} → ${half.handles} → ${end.handles}, requests ${first.requests} → ${half.requests} → ${end.requests}`);
+  if (first.runtimeRssKb !== null) assert.ok(end.runtimeRssKb <= first.runtimeRssKb + 64 * 1024, `the Runtime's resident size went from ${first.runtimeRssKb} KB to ${half.runtimeRssKb} KB to ${end.runtimeRssKb} KB`);
 });
