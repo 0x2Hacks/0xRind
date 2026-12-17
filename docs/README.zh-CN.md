@@ -22,4 +22,4 @@ English | [简体中文](README.md)
 
 想先抓住设计要点：读[资源所有权](internals/01-runtime/resource-ownership.zh-CN.md)、[压缩交接](internals/02-context/compaction-handoff.zh-CN.md)、[工具结果双视图](internals/04-tools/tool-results.zh-CN.md)、[任务通知与续接](internals/05-autonomy/task-notifications.zh-CN.md)、[one-shot 请求作用域](internals/07-surfaces/one-shot.zh-CN.md)。
 
-需要启动项目：读[CLI 源码运行](internals/07-surfaces/interactive-cli.zh-CN.md#从源码运行)、[配置与凭证](internals/06-models/authentication-and-settings.zh-CN.md)、[Desktop](internals/07-surfaces/desktop.zh-CN.md)、[Web/Mobile](internals/07-surfaces/web-and-mobile.zh-CN.md)、[消息网关](internals/07-surfaces/gateway.zh-CN.md)。
+需要启动项目：读[CLI 源码运行](internals/07-surfaces/interactive-cli.zh-CN.md#从源码运行)、[配置与凭证](internals/06-models/authentication-and-settings.zh-CN.md)、[Desktop](internals/07-surfaces/desktop.zh-CN.md)、[Web/Mobile](internals/07-surfaces/web-and-mobile.zh-CN.md)、[消息网关](internals/07-surfaces/gateway.zh-CN.md)。需要更新或重启正在跑的服务：读[把正在跑的服务换到新版本](guide/restart.zh-CN.md)。

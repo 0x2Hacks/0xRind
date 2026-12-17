@@ -18,6 +18,7 @@ English | [简体中文](README.zh-CN.md)
 | 把项目背景、 Skills 固定下来 | [把项目装进 Rind](project-context.zh-CN.md) |
 | 一个人干不过来，派给一个团队 | [把工作派给一个团队](teams.zh-CN.md) |
 | 不坐在终端前，让脚本调遣 Rind | [不进场也能用 Rind](automation.zh-CN.md) |
+| 代码更新了，想把后台服务换到新版本 | [把正在跑的服务换到新版本](restart.zh-CN.md) |
 | 忘了某个键或命令 | [快捷键与命令速查](cheatsheet.zh-CN.md) |
 
 ## 三分钟建立直觉

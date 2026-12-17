@@ -18,6 +18,7 @@ Architecture and implementation details live in [internals](../internals/README.
 | Pin down project background and Skills | [Load the project into Rind](project-context.md) |
 | One person is not enough, so hand work to a team | [Hand the work to a team](teams.md) |
 | Not sitting at the terminal; let scripts drive Rind | [Use Rind without being at the terminal](automation.md) |
+| There are new commits, and the background services should run them | [Switch the running services to a new build](restart.md) |
 | Forgot a key or a command | [Keyboard shortcuts and command cheatsheet](cheatsheet.md) |
 
 ## Build intuition in three minutes
