@@ -1,6 +1,6 @@
 # RindTest：`notify=manual` 任务长等待问题归档与兜底方案（2026-12-16）
 
-> 状态：档 1（观察）已实现、已测试，随本文在 RindTest 仓库本地提交；未 push、未部署、未上线，上线另行决定。界面上的六项决定已在 2026-12-16 拍板，见第 6 节。档 2、档 3 未开始，相关段落仍是提案。深度验证三项里，第 1 项（三段接起来的全链路真实测试）和第 2 项（慢节奏、长距离）已做，第 3 项未做，见第 7 节。
+> 状态：档 1（观察）已实现、已测试，随本文在 RindTest 仓库本地提交；未 push、未部署、未上线，上线另行决定。界面上的六项决定已在 2026-12-16 拍板，见第 6 节。档 2 的设计于 2026-12-17 备案（5.3 节），未实现；档 3 未开始，相关段落仍是提案。深度验证三项里，第 1 项（三段接起来的全链路真实测试）和第 2 项（慢节奏、长距离）已做，第 3 项未做，见第 7 节；那里还记着 2026-12-17 复盘查出的四个缺口。
 
 ## 1. 问题
 
@@ -116,32 +116,116 @@
 
 ### 5.3 档 2：给出口
 
-未实现。目的：过阈值后告诉模型真相，再给一个原地换车道的动作。模型不调用，就和现在完全一样。
+未实现。2026-12-17 备案：设计讨论了一轮，记在这里；先做档 1，档 2 做不做、何时做另行决定。目的不变：过阈值后告诉模型真相，再给一个带期限的动作，让它把任务原地换到 `on_exit`。模型不调用，就和现在完全一样。
+
+来历：
+
+- 「让模型把任务换成 `on_exit`」是本文第一版（2026-12-16，`5ea1765e`）随档 1 一起提出的三档方案里的第二档。它不是上游已有的功能，也不是生产提出的新需求，是从第 3 节的根因推出来的：任务放错了地方。
+- 「期限」来自 2026-12-17 讨论时用户指出的洞：任务有 bug 一直不退出，换成 `on_exit` 之后就是一个在后台长期存在、自己不会退出的任务。
+
+现状（2026-12-17 只读核查，未改文件）：
+
+1. **后台任务默认没有期限。** `bash` 的 `timeout_ms` 默认 `null`（[shell-tools.ts](../runtime/src/infrastructure/tools/shell-tools.ts) `:1854`），为 `null` 时不挂定时器（`:916-925`）。期限只能在启动时给，启动后没有改它的入口。
+2. **不退出的任务很少，但确实有。** 扫描时间 2026-12-17 14:22（UTC+8）：会话名 ≥ `20261001` 且有 `tasks.jsonl` 的 7,895 个会话，共 328,207 个任务（`on_exit` 325,732、`manual` 2,475），其中转到后台的 25,498 个。转到后台的任务里，到期被 `timeout_ms` 终止的 1,982 个（`on_exit` 1,835、`manual` 147）；设了期限但没到期就结束的任务从日志里认不出来，因为期限不落盘。日志里最后一条仍是 `running` 的 7 个，其中进程确实还活着的 3 个：`on_exit` 1 个（0.3 小时）；`manual` 2 个（约 66.7 小时；同日早一次核查确认它们是 12-14 晚启动的，从没被 `wait` 过）。口径见第 9 节。
+3. **一个不退出的 `on_exit` 任务，今天只有四条路能停**：任务自己退出；人去 Background 页停它或打断；请求被放弃（`closeRequest`，`:1290-1297`）；Runtime 关闭（`close`，`:1316`）。期限只对启动时设了 `timeout_ms` 的任务生效。
+4. **任务结束时通知模型的机制是现成的。** `save()` 在状态进入终态时写 `event_id`（`:1173-1175`）。`pendingNotification` 要求是 `on_exit`、已转后台、已提交、未送达，并且**不是 `cancelled`**（[context-manager.ts](../runtime/src/application/context-manager.ts) `:3309-3317`）。`deliver()` 把这些任务写成一条 `role: "user"` 的 `<runtime_notification kind="task_completed">` 消息，按 `event_id` 去重，然后跑一个续跑回合（`:3455-3501`）。没有「任务还在跑也能叫醒」的机制。
+5. **现有的期限到期就是「先终止、再通知」。** 定时器到期调用 `terminateRecord(record, "timed_out", "Runtime deadline exceeded (N ms)")`（shell-tools.ts `:916-925`），终止后走第 4 条的通路。生产里 1,835 个被期限终止的 `on_exit` 后台任务，1,832 个的结果标记为已送达。
+6. **`on_exit` 的自动续跑按请求过滤。** `backgroundWait` 只认 `request_id` 等于当前 scope 的任务（[execution.ts](../runtime/src/server/execution.ts) `:420-430`），续跑前的检查同样（`:954-958`）。`task_control` 的四个动作则对本会话的任何任务可用，只检查任务属于本会话（shell-tools.ts `:996-997`）。`_request_id` 对所有工具调用通用注入（[tool-processor.ts](../runtime/src/application/tool-processor.ts) `:779-790`），但 `task_control` 的 handler 现在不把它传下去（shell-tools.ts `:1906-1919`）。
+7. **没有「延长」这个概念。** 同一笔 `bash` 调用重复发，返回的是同一个任务，不重开、不改期限（shell-tools.ts `:633-660`）。
+8. **换车道并结束回合之后，页面上是 `↻`，不是 `◔`。** 成员显示 `↻ Running a job`（[projection.ts](../agent-management/src/projection.ts) `:11`、[agents-model.js](../frontend-cli/lib/agents-model.js) `:15`、`:27`、`:36`）；团队行尾的 `● N` 不数它，`working` 只数状态是 `Working` 的成员（`:306`）；顶栏的 `● N Working` 仍然数它（`runningCount`，`:548-554`）；详情栏显示「任务名 · continues by itself」（[agents-detail.js](../frontend-cli/lib/agents-detail.js) `:50-54`）。
+
+已定（2026-12-17，用户）：
+
+1. **堵这个洞用「给 `watch` 加期限」。** 另一个办法（不换车道，把 `manual` 每跳的上限从 5 分钟拉长）不采用。它的事实留档：`332f89fe` 的提交说明写明等待是事件驱动的、阻塞时不花任何东西、每 10 秒有一次进度事件、可以打断，所以拉长每跳在机制上可行；5 分钟这个上限的由来没有找到依据。
+2. **期限由模型报，单个期限最长 6 小时。** 任务没完成，模型可以续跑，但不能无限时间留在后台。
+3. **到期终止，终止后通知模型**，让它知道并处理。不另写「不终止、只叫醒」的机制：那要在所有 `on_exit` 任务共用的 `deliver()` 里加分支，再加一套独立的通知标记，风险落在全部叫醒上。
+4. **期限不显示在页面上。**
+5. **先备案，先做档 1。** 档 2 做不做、何时做另行决定。
+
+设计（作者的建议；除了上面五条，都待用户确认）：
+
+- **谁能被 `watch`**：同时满足四条。累计等待过了阈值（`wait_timed_out_ms` 达到 `LONG_WAIT_MS`）；仍在跑；`notify` 是 `manual`；是本请求启动的任务（`record.request_id` 等于本次调用的 `_request_id`）。不满足的调用返回错误，任务不变。
+  - 过阈值的门槛让误用碰不到服务、监视器，它们不会被等上 60 分钟；它也让「一开始就是 `on_exit` 的任务能不能 `watch`」不需要再定。
+  - 按请求限制比第一版写的「本回合」更严。理由是上面第 6 条：上一请求留下的任务换了车道之后怎么续跑，没有核实过；这条限制让它不会发生。
+- **`watch` 做什么**：把 `record.notify` 改成 `"on_exit"`，`save(record, { notify: "on_exit", lane_switched: true, … })`，挂一个到期定时器。落盘的字段是 `lane_switched`、`watch_timeout_ms`、`watch_deadline_at`，名字实现时定。
+  - 为什么改一个字段就够：唤醒路径的闸门全部读 `record.notify`，换车道后自动生效，不用新写唤醒逻辑。闸门清单：context-manager.ts `:3315`、execution.ts `:424`、`:570`、`:713`、[turn-runner.ts](../runtime/src/core/turn-runner.ts) `:1231`、shell-tools.ts `:1019-1021`。
+- **期限**：必填。从调用 `watch` 那一刻起算。下限 60 秒，防止手滑报成 1 秒；上限 6 小时，是设置项。
+- **同一个任务只定一次期限**：第二次 `watch` 不延长，只把现有期限告诉模型。「续跑」指被终止之后重新启动一个新任务，那时重新报期限。不这样定，模型一遍遍调 `watch` 就能把任务一直留在后台。
+- **到期**：调用 `terminateRecord(record, "timed_out", …)`，终止进程树，状态记 `timed_out`，原因写明是它自己报的期限到了。不能记 `cancelled`，记成它就不触发通知（上面第 4 条）。任务自带的 `timeout_ms` 期限和 `watch` 期限并存时，先到的生效：`terminateRecord` 把先到的状态写进 `termination_status`，后来的不覆盖（shell-tools.ts `:1546-1551`）。
+- **通知**：不新写。终止后 `save()` 写 `event_id`，`deliver()` 按现有通路写一条 `task_completed` 通知并续跑。终止那一刻模型正 `wait` 着这个任务的话，它直接从 `wait` 的返回里拿到结果。
+- **返回给模型的**：`watch` 的结果里说明已换成 `on_exit`、期限到什么时候、现在可以结束回合。
+- **换车道之后**：`on_exit` 的预算规则生效，再超时 2 次等待被拒，要求结束回合，此时是真话。
+- **过阈值的那句话**：`manual` 且过阈值时，往这次 `wait` 结果的 `meta` 里放 `long_wait`；`projectShellForModel`（[result-normalizer.ts](../runtime/src/infrastructure/persistence/result-normalizer.ts) `:329-335`）仅当它存在时追加一句（见下）。这打破档 1「模型什么都看不到」，是有意的。
+- **页面**：换车道成功后，该任务不再计入长等待，因为它是 `on_exit` 了，回合不再被它占着。`watch` 在清除规则（5.2）里按「不是 `wait` 的 `task_control` 动作」处理，不改变标签。回合结束后成员是 `↻ Running a job`。期限不显示。
+
+改动位置：
 
 | 位置 | 改什么 |
 |---|---|
-| `shell-tools.ts` `taskControl` 的 wait 分支（`:1018-1041`） | 新增 `action === "watch"`：任务未结束且 `notify` 不是 `on_exit` 时，把 `record.notify` 改成 `"on_exit"` 并 `save(record, { notify: "on_exit", lane_switched: true })` |
-| `shell-tools.ts` 工具描述（`:1879-1896`，`action` 枚举在 `:1885`） | `action` 枚举加 `"watch"`，描述加一句（全局可见的 schema 变化） |
-| `shell-tools.ts` wait 分支（`:1041` 之后） | `manual` 且过阈值时，往 `meta` 里放 `long_wait` |
-| [result-normalizer.ts](../runtime/src/infrastructure/persistence/result-normalizer.ts) `projectShellForModel`（`:329-335`） | 仅当 `meta.long_wait` 存在时追加一句 |
+| shell-tools.ts `taskControl`（`:929-1042`） | 新分支 `action === "watch"`：条件检查、换车道、落盘、挂到期定时器 |
+| shell-tools.ts `task_control` 的定义（`:1878-1920`） | `action` 枚举加 `"watch"`，加参数 `timeout_ms`，描述加两句；handler 加传 `_request_id`（`:1906-1919`） |
+| shell-tools.ts wait 分支（`:1041` 之后） | `manual` 且过阈值时，往 `meta` 里放 `long_wait` |
+| result-normalizer.ts `projectShellForModel`（`:329-335`） | 仅当 `meta.long_wait` 存在时追加一句 |
+| shell-tools.ts `longWaitingTasks`（`:1048`） | 已换成 `on_exit` 的任务不再列出；按车道还是按 `lane_switched` 过滤，实现时定 |
+| execution.ts `trackLongWait`（`:364-404`） | `watch` 按「不是 `wait` 的 `task_control` 动作」处理，现有代码已经如此，只需要测试钉住 |
 
-为什么改一个字段就够：唤醒路径的闸门全部读 `record.notify`，换车道后自动生效，不用新写唤醒逻辑。闸门清单：[context-manager.ts](../runtime/src/application/context-manager.ts) `:3315`、execution.ts `:424`、`:570`、`:713`、[turn-runner.ts](../runtime/src/core/turn-runner.ts) `:1231`、shell-tools.ts `:1019-1021`。
+过阈值后追加的那句话（草案，替代第一版）：
 
-追加的那句话（草案）：
+> You have waited 1h05 on this task over 13 timed-out waits. It was started with notify=manual, so it will not resume this session by itself. To be resumed when it exits, call task_control (action watch, task_id X, timeout_ms N; at most 21600000, and the task is terminated when that time runs out) and end your turn. You can also keep waiting as before.
 
-> You have waited 32 min on this task over 7 timed-out waits. It was started with notify=manual, so it will not resume this session by itself. To be resumed when it exits, call task_control (action watch, task_id X) and end your turn. You can also keep waiting as before.
+模型在期限到了的时候收到的那条通知（按现有格式；字段取自 `taskReference` 和 `deliver()`）：
 
-限制：只换本回合启动的任务（`origin_turn_id` 对比当前回合）。上一回合启动的任务换了车道，会在 request 结束后触发续跑，而成员 run 已经结束，agent-management 如何处理这种迟到的续跑尚未核实。
+```
+<runtime_notification kind="task_completed">
+{"facts":[{"task_id":"task_…","status":"timed_out","notify":"on_exit","origin_tool_call_id":"…","event_id":"task_…:1",
+           "exit_code":…,"elapsed_ms":…,"reason":"Watch deadline exceeded (21600000 ms): …",
+           "output_path":…,"output_incomplete":false}],
+ "untrusted_process_output":[{"task_id":"task_…","stdout":"…末尾 2000 字…","stderr":"…"}]}
+</runtime_notification>
+```
 
-换车道后 on_exit 的预算规则生效：再超时 2 次等待被拒，要求结束回合（此时是真话）。
+模型由此知道三件事：任务没跑完；是因为超过了它自己报的期限被终止的；输出末尾是什么。之后它可以重跑并报更长的期限、放弃并报告，或者做别的。
+
+工具说明的变化（待用户决定）：`task_control` 的说明每个请求都发给模型（shell-tools.ts `:1881-1905`），现在的动作是 `list`、`read`、`wait`、`cancel`，`wait_ms` 是 1000..300000、默认 30000。档 2 要加三样：
+
+- `action` 的枚举多一个 `watch`。
+- 多一个参数 `timeout_ms`（整数，60000..21600000，`watch` 必填）。
+- 描述多两句（草案）：`watch switches a task you have waited an hour on to notify=on_exit and bounds it: it is terminated when timeout_ms runs out. Watch: {action:"watch",task_id:"...",timeout_ms:3600000}.`
+
+这份说明所有会话的模型都看得到，所以它是全局可见的 schema 变化，和第 4 节否掉的三处改法是同一类。模型不调 `watch`，行为就不变。
+
+保证了的和没保证的：
+
+- **保证了**：每个被看护的任务最晚在模型报的期限（不超过 6 小时）被终止，不会无限留在后台；正常情况下终止后模型一定收到通知。
+- **没保证**：重跑多少次。每次重跑是一个新任务，和旧任务没有关联，系统数不了。作者建议先不设上限，上线后看数据再定；每一轮人都看得见（`↻`），也停得了。
+
+风险，按重要程度：
+
+1. **所有会话的模型都会看到改过的工具说明。** 最具体的坏情况是对服务、监视器误调 `watch`，到期限服务被终止。「等够 60 分钟才能 `watch`」这条门槛就是为它设的。
+2. **真模型会怎么用它，现在测不出来**：会不会调、期限报多长、被终止后重跑还是放弃。测试里的假模型回答不了。
+3. **误杀。** 期限报短了，正常的作业被终止，进度作废。第 2 节里那两个任务的寿命是 150 分钟和 90 分钟，等满 60 分钟后最多还要 90 分钟；上限 6 小时，提示里要求把时间给足，正常不太会碰到。
+4. **重跑没有上限。**
+5. **打破档 1「模型什么都看不到」的承诺。** 过阈值后每次超时的 `wait` 结果多一句话；上线后复扫时，等待的分布可能因此改变。
+6. **实现上的坑**，都在新写的代码里：状态记 `timed_out`；和任务自带的期限并存；只允许本请求的任务。共用的投递路径 `deliver()` 不动。
+
+实现时的测试计划，都走真实入口（AGENTS.md 第 6 条）：
+
+1. **监督器级，真进程**（`shell-and-tasks.test.js` 的写法）：`watch` 换车道并落盘三个字段；到期后进程树被杀、状态 `timed_out`、原因文案对；与任务自带的 `timeout_ms` 并存时先到的生效；第二次 `watch` 不延长；没过阈值的、不是本请求的、已结束的任务都被拒，任务不变。
+2. **真实共享宿主端到端**（`long-wait-observe.test.js` 的写法）：模型过阈值后调 `watch` 并结束回合，请求保持、会话不算空闲；任务自然结束，模型收到 `task_completed` 通知；任务不退出，到期被终止，模型收到的通知里 `status` 是 `timed_out`；模型收到的其余请求里没有多余的字段。
+3. **三段接起来的全链路**（`agents-long-wait-e2e.test.js` 的 harness）：换车道前页面是 `◔ Waiting`，回合结束后是 `↻ Running a job`，页面上没有期限。
+4. **变异验证**：把 `timed_out` 改成 `cancelled`（通知必须消失，测试变红）；去掉按请求的过滤；去掉过阈值的门槛；让第二次 `watch` 延长期限。
 
 收益估计（只是量级）：被等 ≥60 分钟的 14 个任务合计 22.9 小时（补扫于 2026-12-16 12:22，占该车道 120 小时等待时长的 19.1%），其中超出 60 分钟的部分是 8.9 小时。按 60 分钟阈值，约 14 小时仍是忙等，约 8.9 小时变成零交互；按现在 300 s 一跳计，样本期内合计少约 107 次往返（8.9 × 12）。只计超时的等待是 8.7 小时、约 104 次，量级不变。
+
+更正：2026-12-17 的讨论里说过「档 2 和拉长每跳只差往返次数」，不准确。换车道并结束回合之后，成员显示的是 `↻ Running a job`，不是 `Working ◔`。
 
 ### 5.4 档 3：自动兜底
 
 未实现。在共用底座的 wait 分支里，`manual` 且累计等待过阈值且没换过，就执行和 `watch` 相同的切换。没有 schema 变化，没有文案变化；现有的「or end your turn and rely on notify=on_exit」从这一刻起变成真话。
 
 待定：换车道后预算规则是否生效。生效则过阈值后约 10 分钟等待被拒，但有唤醒保证；豁免则等待永不被拒，只是多了一条安全出口，需要多一个标记字段。
+
+期限带来的新问题（2026-12-17）：档 2 把期限定在 `watch` 上之后，档 3 的自动切换没有模型来报期限。期限取什么，随档 2 一起定。
 
 ## 6. 档 1 的界面效果
 
@@ -436,6 +520,11 @@ in.
 - **历史回放**没有做。按运行时口径重扫，触发集就是第 2 节的 14 个任务（口径见第 6 节）。
 - **按真实节奏的长跑**没有做。第 9 项是缩到 90 秒和 7 秒的版本，跳长不是生产的 5 分钟；一跳真的阻塞 5 分钟、一个回合持续一两个小时时，Runtime 和服务是什么情况，只有按真实节奏跑才知道。
 - **上线后复扫**（深度验证第 3 项）：P50、P90、「≥30 分钟占比」三个数不变，才算没破坏。档 1 不改模型看到的任何东西，这一条是保险，不是证明。
+- **2026-12-17 复盘查出的四个缺口**，都还没补。前两个各是一条真实路径的用例加两行单测断言，作者建议上线前补上；后两个作者建议记录在案、不补。
+  - **真实入口上的打断。** 长等待中被打断（`turn_cancelled`、`turn_failed`）之后标签清掉，代码上和「回合结束」是同一行（[live-sessions.ts](../runtime/src/client/live-sessions.ts) `:264`、execution.ts `:398-400`），但真实路径只跑过 `turn_completed`。live 表的单测也只断言了 `turn_completed` 和 `settle`，没有断言 `turn_cancelled`、`turn_failed` 和 `reset`。
+  - **真实入口上的「输入一句话」**（第 6 节动态过程第 4 步）。那一段是读代码写出来的：`submitInput` 调 `releaseWait`（execution.ts `:1187`），被释放的等待返回 `released`，不计入累计（shell-tools.ts `:1032`、`:1531`），标签保持到模型的下一个动作。没有测试驱动过一次真实的输入再核对标签。这是人用这个功能时唯一会做的动作。
+  - **事件队列满 128 条之后的补发分支**（execution.ts `:465-489`、`:512-528`）。它是既有的机制，runtime 的测试里没有用例走到它；长等待只在报告被挤掉时经过它。失败时的表现是标签晚一跳，最长 5 分钟。
+  - **长等待期间发生上下文压缩。** 按读代码，压缩不是工具调用，只发 `context_compacted`（[turn-runner.ts](../runtime/src/core/turn-runner.ts) `:738`、`:915`、`:1653`），`trackLongWait` 和 live 表都不处理它，标签不变。没有测试。
 
 环境说明：runtime 的 `http-proxy.test.js`「routes via HTTP_PROXY and respects NO_PROXY」在本机 shell 里会失败，原因是 shell 里有小写的 `no_proxy=127.0.0.1,localhost,::1`，而测试只清空大写的 `NO_PROXY`；在 `env -u no_proxy` 下通过。与本次改动无关。
 
@@ -451,11 +540,22 @@ in.
 6. 团队面板的 `Members` 行不显示等待数（2026-12-16）：那个面板在生产界面到不了，加上去只在测试里看得到。
 7. 顶栏 `● N Working` 与团队行 `● N` 的口径不同（第 6 节「连带效果」）：接受，不改（2026-12-16）。前者答「多少成员还在回合里」，后者答「多少成员在干活」。
 
+已定（2026-12-17）：
+
+8. 档 2 堵洞用「给 `watch` 加期限」，不拉长 `manual` 的每跳（5.3）。
+9. 期限由模型报，单个最长 6 小时；没完成可以续跑，但不能无限时间留在后台。
+10. 到期终止，终止后按现有机制通知模型；不另写「不终止、只叫醒」。
+11. 期限不显示在页面上。
+12. 档 2 先备案，档 1 先做。
+
 仍待定：
 
 1. 档 1 何时上线。代码只在 RindTest 本地提交，未 push、未部署、未重启生产。
-2. 档 2 的全局 schema 变化是否接受。
-3. 档 3 换车道后预算规则是否生效。
+2. 档 2 是否做、何时做。
+3. 档 2 的全局 schema 变化是否接受（5.3「工具说明的变化」）。
+4. 档 2 设计里作者建议的各条是否确认（5.3「设计」）：等够阈值才能 `watch`；期限必填、从调用起算、下限 60 秒；同一个任务只定一次；重跑不设上限。
+5. 档 3：换车道后预算规则是否生效；自动切换时期限取什么。
+6. 深度验证：是否按真实节奏跑一遍长跑（第 7 节，作者建议不必）；第 7 节 2026-12-17 的四个缺口补哪几个；上线后复扫要等上线时间点。
 
 ## 9. 数字复现
 
@@ -464,6 +564,8 @@ in.
 每个任务：`bash` 行给出 task id 和 notify（缺省为 `on_exit`）；`task_control` 行里 `args.action === "wait"` 的时长取 `ts_end - ts_start`；最终状态取 `tasks.jsonl` 里该任务的最后一条记录。
 
 ≥60 分钟的合计等待时长来自另一次补扫（2026-12-16 12:22，UTC+8）：同样的会话名单和逐任务口径，对每个任务把 `wait` 调用的时长相加。`manual` 车道被等 ≥60 分钟的 14 个任务合计 22.9 小时，超出 60 分钟的部分 8.9 小时，最终状态完成 10、超时 2、失败 2；`on_exit` 的 9 个任务合计 16.8 小时，全部启动于 2026-12-12 或更早，全部完成。同一次扫描里 `manual` 被等 ≥30 分钟的是 33 个 / 35.7 小时 / 29.7%，与第 2 节一致。
+
+5.3 节的现状数字来自 2026-12-17 14:22（UTC+8）的一次扫描，只读、流式读取、每个任务只留几个小字段。会话名单是名字前 8 位 ≥ `20261001` 且有 `tasks.jsonl` 的会话（7,895 个，共 1,496,318 行，没有解析不了的行）；每个任务取它最后一条记录（没有任何任务在终态之后又出现非终态的记录）；「转到后台」是 `handoff === true`；「被期限终止」是 `reason` 以 `Runtime deadline exceeded` 开头；「进程还活着」是 `/proc/<pid>` 存在，且进程启动时间与任务的 `started_at` 相差不到 15 秒。
 
 运行时口径的数字来自 2026-12-16 14:22（UTC+8）的重扫：会话名单和逐任务口径不变，只计 `result.data.return_reason === "yield_timeout"` 的 `wait` 调用。`manual` 车道被等 ≥60 分钟的 14 个任务全部过线，超时等待合计 22.7 小时；`on_exit` 的 9 个也全部过线，但它们都早于 2026-12-15 引入的 `WAIT_TIMEOUT_BUDGET`（`332f89fe`），在那条规则下一个 `on_exit` 任务最多累计 10 分钟超时等待。
 

@@ -1,6 +1,6 @@
 # RindTest: Long Waits on `notify=manual` Tasks — Problem Archive and Safety Nets (2026-12-16)
 
-> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; not pushed, not deployed, not shipped — shipping is a separate decision. The six interface decisions were settled on 2026-12-16; see section 6. Tiers 2 and 3 have not started, and their sections are still proposals. Of the three parts of deep verification, part 1 (the whole chain, real, all three parts together) and part 2 (a slower pace, a longer run) are done and part 3 is not; see section 7.
+> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; not pushed, not deployed, not shipped — shipping is a separate decision. The six interface decisions were settled on 2026-12-16; see section 6. Tier 2's design was filed on 2026-12-17 (section 5.3) and is not implemented; Tier 3 has not started, and its section is still a proposal. Of the three parts of deep verification, part 1 (the whole chain, real, all three parts together) and part 2 (a slower pace, a longer run) are done and part 3 is not; see section 7, which also records the four gaps found in the review of 2026-12-17.
 
 ## 1. The problem
 
@@ -116,32 +116,116 @@ The interface effect is in section 6.
 
 ### 5.3 Tier 2: a way out
 
-Not implemented. Goal: past the threshold, tell the model the truth and offer an action that switches lanes in place. If the model never calls it, nothing changes.
+Not implemented. Filed on 2026-12-17: the design was discussed for one round and is recorded here; Tier 1 comes first, and whether and when Tier 2 is built is a separate decision. The goal is unchanged: past the threshold, tell the model the truth and offer an action with a deadline that switches lanes in place. If the model never calls it, nothing changes.
+
+Where it comes from:
+
+- "Let the model switch the task to `on_exit`" is Tier 2 of the three-tier plan this document proposed in its first version (2026-12-16, `5ea1765e`), together with Tier 1. It is not an upstream feature and not a request from production; it follows from the cause in section 3: the task was in the wrong lane.
+- "The deadline" comes from a hole the user pointed out in the discussion of 2026-12-17: a task with a bug that never exits, once switched to `on_exit`, stays in the background for good and never stops by itself.
+
+The state of things (2026-12-17, read-only, no file changed):
+
+1. **Background tasks have no deadline by default.** `bash`'s `timeout_ms` defaults to `null` ([shell-tools.ts](../runtime/src/infrastructure/tools/shell-tools.ts) `:1854`), and `null` sets no timer (`:916-925`). A deadline can only be given at start; there is no way to change one afterwards.
+2. **Tasks that never exit are few, but they exist.** Scanned 2026-12-17 14:22 (UTC+8): 7,895 sessions named `20261001` or later that have a `tasks.jsonl`, 328,207 tasks in all (`on_exit` 325,732, `manual` 2,475), of which 25,498 went to the background. Of those, 1,982 were terminated at a `timeout_ms` deadline (`on_exit` 1,835, `manual` 147); a task that was given a deadline and ended before it cannot be told from the log, because the deadline is not written to disk. Seven have `running` as the last record in the log, and for three of them the process is really alive: one `on_exit` (0.3 hours) and two `manual` (about 66.7 hours; an earlier check the same day confirmed they were started on the evening of 12-14 and never waited on). The measure is in section 9.
+3. **Today an `on_exit` task that never exits stops only four ways**: the task exits; a person stops it on the Background page or interrupts; the request is abandoned (`closeRequest`, `:1290-1297`); the Runtime closes (`close`, `:1316`). The deadline mechanism only applies to a task that was given a `timeout_ms` at start.
+4. **The mechanism that tells the model a task ended exists.** `save()` writes `event_id` when the status turns terminal (`:1173-1175`). `pendingNotification` requires `on_exit`, handed off, committed, not delivered, and **not `cancelled`** ([context-manager.ts](../runtime/src/application/context-manager.ts) `:3309-3317`). `deliver()` writes those tasks as one `role: "user"` message, `<runtime_notification kind="task_completed">`, deduplicated by `event_id`, and then runs a continuation turn (`:3455-3501`). There is no mechanism to wake the model while a task is still running.
+5. **Today's deadline already means "terminate first, then notify".** When the timer fires it calls `terminateRecord(record, "timed_out", "Runtime deadline exceeded (N ms)")` (shell-tools.ts `:916-925`), and the termination takes path 4. In production, of 1,835 background `on_exit` tasks terminated by a deadline, 1,832 have their result marked delivered.
+6. **Automatic continuation for `on_exit` is filtered by request.** `backgroundWait` only holds tasks whose `request_id` equals the current scope's ([execution.ts](../runtime/src/server/execution.ts) `:420-430`), and so does the check before a continuation (`:954-958`). The four `task_control` actions work on any task of the session and only check that the task belongs to the session (shell-tools.ts `:996-997`). `_request_id` is injected into every tool call ([tool-processor.ts](../runtime/src/application/tool-processor.ts) `:779-790`), but the `task_control` handler does not pass it on today (shell-tools.ts `:1906-1919`).
+7. **There is no such thing as extending a deadline.** Sending the same `bash` call again returns the same task; it neither restarts nor changes the deadline (shell-tools.ts `:633-660`).
+8. **After the lane switch and the end of the turn, the page shows `↻`, not `◔`.** The member reads `↻ Running a job` ([projection.ts](../agent-management/src/projection.ts) `:11`, [agents-model.js](../frontend-cli/lib/agents-model.js) `:15`, `:27`, `:36`); the team row's trailing `● N` leaves it out, because `working` counts members whose status is `Working` (`:306`); the top bar's `● N Working` still counts it (`runningCount`, `:548-554`); the detail panel shows "task name · continues by itself" ([agents-detail.js](../frontend-cli/lib/agents-detail.js) `:50-54`).
+
+Settled (2026-12-17, the user):
+
+1. **The hole is closed by giving `watch` a deadline.** The other way (leave the lane alone and lengthen the `manual` hop cap from 5 minutes) is not taken. Its facts are kept for the record: the commit message of `332f89fe` says a wait is event-driven and costs nothing while it blocks, that there is a progress event every 10 s, and that it can be interrupted, so a longer hop is mechanically possible; where the 5-minute cap came from was not found.
+2. **The model states the deadline, and one deadline is at most 6 hours.** If the work is not done the model may run it again, but it cannot stay in the background for an unlimited time.
+3. **Terminate at the deadline, then notify the model**, so that it knows and can act. No separate "wake without terminating" mechanism: that would add a branch to `deliver()`, which every `on_exit` task shares, plus a second set of notification markers, putting every wake-up at risk.
+4. **The deadline is not shown on any page.**
+5. **File it, and do Tier 1 first.** Whether and when Tier 2 is built is a separate decision.
+
+Design (the author's proposal; everything beyond the five points above awaits the user's confirmation):
+
+- **Which tasks can be watched**: four conditions at once. Its timed-out waits have passed the threshold (`wait_timed_out_ms` has reached `LONG_WAIT_MS`); it is still running; its `notify` is `manual`; it was started by this request (`record.request_id` equals the call's `_request_id`). A call that does not qualify returns an error and leaves the task alone.
+  - The threshold keeps misuse away from services and watchers, which are never waited on for 60 minutes, and it makes "can a task that was `on_exit` from the start be watched" a question that no longer needs an answer.
+  - Restricting by request is stricter than the first version's "current turn". The reason is item 6 above: how a task left over from an earlier request would continue after a lane switch was never verified, and this restriction keeps it from ever happening.
+- **What `watch` does**: sets `record.notify` to `"on_exit"`, calls `save(record, { notify: "on_exit", lane_switched: true, … })`, and arms one deadline timer. The fields written to disk are `lane_switched`, `watch_timeout_ms` and `watch_deadline_at`; the names are decided at implementation.
+  - Why one field is enough: every gate on the wake-up path reads `record.notify`, so the switch takes effect by itself and no new wake-up logic is needed. The gates: context-manager.ts `:3315`, execution.ts `:424`, `:570`, `:713`, [turn-runner.ts](../runtime/src/core/turn-runner.ts) `:1231`, shell-tools.ts `:1019-1021`.
+- **The deadline**: required. Counted from the moment `watch` is called. At least 60 seconds, so a slip of the hand cannot say 1 second; at most 6 hours, a setting.
+- **One deadline per task**: a second `watch` does not extend it; it only tells the model the deadline it already has. "Running it again" means starting a new task after the old one was terminated, with a new deadline. Without this rule a model could keep a task in the background for good by calling `watch` again and again.
+- **At the deadline**: call `terminateRecord(record, "timed_out", …)`. The process tree is terminated, the status is recorded as `timed_out`, and the reason says that the deadline the model itself stated has run out. It must not be recorded as `cancelled`, which triggers no notification (item 4 above). When the task's own `timeout_ms` deadline and the `watch` deadline both exist, the first to arrive wins: `terminateRecord` writes the first status into `termination_status`, and a later one does not overwrite it (shell-tools.ts `:1546-1551`).
+- **The notification**: nothing new. After the termination `save()` writes `event_id`, and `deliver()` writes a `task_completed` notification through the existing path and continues. If the model is inside a `wait` on that task when the deadline arrives, it gets the same result from the `wait`'s return.
+- **What `watch` returns**: that the task is now `on_exit`, when the deadline is, and that the model can end its turn now.
+- **After the switch**: the `on_exit` budget rule applies: 2 more timed-out waits and the wait is refused with a request to end the turn (which is now true).
+- **The sentence past the threshold**: when the task is `manual` and past the threshold, `long_wait` goes into the `meta` of that wait's result, and `projectShellForModel` ([result-normalizer.ts](../runtime/src/infrastructure/persistence/result-normalizer.ts) `:329-335`) appends one sentence only when it is present (below). This breaks Tier 1's "the model sees nothing", on purpose.
+- **On screen**: once the switch has succeeded the task is no longer counted as a long wait, because it is `on_exit` and the turn is no longer held by it. In the clearing rules (5.2) `watch` behaves as "a `task_control` action that is not a wait" and changes no label. Once the turn ends the member is `↻ Running a job`. The deadline is not shown.
+
+Where the changes go:
 
 | Where | Change |
 |---|---|
-| Wait branch of `taskControl` in `shell-tools.ts` (`:1018-1041`) | New `action === "watch"`: when the task has not ended and `notify` is not `on_exit`, set `record.notify` to `"on_exit"` and `save(record, { notify: "on_exit", lane_switched: true })` |
-| `shell-tools.ts` tool description (`:1879-1896`; the `action` enum at `:1885`) | Add `"watch"` to the `action` enum and one sentence to the description (a schema change visible everywhere) |
-| `shell-tools.ts` wait branch (after `:1041`) | When `manual` and past the threshold, put `long_wait` into `meta` |
-| [result-normalizer.ts](../runtime/src/infrastructure/persistence/result-normalizer.ts) `projectShellForModel` (`:329-335`) | Append one sentence only when `meta.long_wait` is present |
+| `taskControl` in shell-tools.ts (`:929-1042`) | A new `action === "watch"` branch: the checks, the lane switch, the fields written to disk, the deadline timer |
+| The `task_control` definition in shell-tools.ts (`:1878-1920`) | `"watch"` in the `action` enum, a `timeout_ms` property, two sentences in the description; the handler passes `_request_id` on (`:1906-1919`) |
+| The wait branch in shell-tools.ts (after `:1041`) | When `manual` and past the threshold, put `long_wait` into `meta` |
+| `projectShellForModel` in result-normalizer.ts (`:329-335`) | Append one sentence only when `meta.long_wait` is present |
+| `longWaitingTasks` in shell-tools.ts (`:1048`) | A task already switched to `on_exit` is left out; whether by lane or by `lane_switched` is decided at implementation |
+| `trackLongWait` in execution.ts (`:364-404`) | `watch` is handled as "a `task_control` action that is not a wait", which the code already does; it only needs a test to pin it |
 
-Why one field is enough: every gate on the wake-up path reads `record.notify`, so the switch takes effect by itself and no new wake-up logic is needed. The gates: [context-manager.ts](../runtime/src/application/context-manager.ts) `:3315`, execution.ts `:424`, `:570`, `:713`, [turn-runner.ts](../runtime/src/core/turn-runner.ts) `:1231`, shell-tools.ts `:1019-1021`.
+The sentence to append (draft; it replaces the first version's):
 
-The sentence to append (draft):
+> You have waited 1h05 on this task over 13 timed-out waits. It was started with notify=manual, so it will not resume this session by itself. To be resumed when it exits, call task_control (action watch, task_id X, timeout_ms N; at most 21600000, and the task is terminated when that time runs out) and end your turn. You can also keep waiting as before.
 
-> You have waited 32 min on this task over 7 timed-out waits. It was started with notify=manual, so it will not resume this session by itself. To be resumed when it exits, call task_control (action watch, task_id X) and end your turn. You can also keep waiting as before.
+The notification the model receives when the deadline passes (in the existing format; the fields come from `taskReference` and `deliver()`):
 
-Limit: only tasks started in the current turn are switched (`origin_turn_id` against the current turn). A task started in an earlier turn would trigger a continuation after the request ends, by which time the member's run is over; how agent-management handles such a late continuation has not been verified.
+```
+<runtime_notification kind="task_completed">
+{"facts":[{"task_id":"task_…","status":"timed_out","notify":"on_exit","origin_tool_call_id":"…","event_id":"task_…:1",
+           "exit_code":…,"elapsed_ms":…,"reason":"Watch deadline exceeded (21600000 ms): …",
+           "output_path":…,"output_incomplete":false}],
+ "untrusted_process_output":[{"task_id":"task_…","stdout":"…last 2000 characters…","stderr":"…"}]}
+</runtime_notification>
+```
 
-After the switch the `on_exit` budget rule applies: 2 more timed-out waits and the wait is refused with a request to end the turn (which is now true).
+From it the model knows three things: the task did not finish; it was terminated because the deadline it stated itself had passed; and how the output ended. It can then run it again with a longer deadline, give up and report, or do something else.
+
+The change to the tool description (awaits the user's decision): the `task_control` description goes to the model with every request (shell-tools.ts `:1881-1905`). The actions today are `list`, `read`, `wait` and `cancel`, and `wait_ms` is 1000..300000, default 30000. Tier 2 adds three things:
+
+- `watch` in the `action` enum.
+- One more parameter, `timeout_ms` (integer, 60000..21600000, required for `watch`).
+- Two sentences in the description (draft): `watch switches a task you have waited an hour on to notify=on_exit and bounds it: it is terminated when timeout_ms runs out. Watch: {action:"watch",task_id:"...",timeout_ms:3600000}.`
+
+Every session's model sees this description, so it is a schema change visible everywhere, the same kind as the three changes section 4 turned down. If the model never calls `watch`, behavior is unchanged.
+
+What is guaranteed, and what is not:
+
+- **Guaranteed**: every watched task is terminated no later than the deadline the model stated (at most 6 hours) and cannot stay in the background for good; in the normal case the model is notified after the termination.
+- **Not guaranteed**: how many times it is run again. Each run is a new task with no link to the old one, so the system cannot count them. The author suggests no cap for now and a decision from the data after shipping; a person can see every run (`↻`) and stop it.
+
+Risks, in order of importance:
+
+1. **Every session's model sees the changed tool description.** The most concrete harm is a `watch` called by mistake on a service or a watcher, which is terminated at the deadline. "Only a task waited on for 60 minutes can be watched" is the rule that keeps this from happening.
+2. **How a real model will use it cannot be tested now**: whether it calls it, how long a deadline it states, whether it runs the task again or gives up after a termination. The fake model in the tests cannot answer.
+3. **Killing a healthy job.** A deadline stated too short terminates a normal job and its progress is lost. The two tasks of section 2 lived 150 and 90 minutes; past 60 minutes of waiting they had at most 90 minutes to go. The cap is 6 hours and the sentence asks for enough time, so it should rarely happen.
+4. **No cap on running it again.**
+5. **It breaks Tier 1's promise that "the model sees nothing".** Past the threshold every timed-out `wait` result carries one more sentence, and the distribution of waiting may change because of it in the rescan after shipping.
+6. **Pitfalls in the implementation**, all in newly written code: record `timed_out`; coexist with the task's own deadline; only tasks of this request. The shared delivery path, `deliver()`, is untouched.
+
+Test plan for the implementation, all through real entry points (AGENTS.md rule 6):
+
+1. **Supervisor level, real processes** (as in `shell-and-tasks.test.js`): `watch` switches the lane and writes the three fields; at the deadline the process tree is killed, the status is `timed_out` and the reason reads right; with the task's own `timeout_ms` the first to arrive wins; a second `watch` does not extend; a task below the threshold, from another request, or already ended is refused and left alone.
+2. **Real shared Runtime, end to end** (as in `long-wait-observe.test.js`): the model calls `watch` past the threshold and ends its turn, and the request stays open and the session does not count as idle; the task ends by itself and the model receives a `task_completed` notification; the task never exits, is terminated at the deadline, and the notification the model receives has `status` `timed_out`; none of the other requests the model receives carries an extra field.
+3. **The whole chain, all three parts together** (the `agents-long-wait-e2e.test.js` harness): before the switch the page shows `◔ Waiting`, after the turn ends `↻ Running a job`, and no page shows the deadline.
+4. **Mutation checks**: record `cancelled` instead of `timed_out` (the notification must disappear and the test go red); remove the filter by request; remove the threshold gate; let a second `watch` extend the deadline.
 
 Estimated benefit (order of magnitude only): the 14 tasks waited on ≥60 min total 22.9 hours (a follow-up scan on 2026-12-16 12:22; 19.1% of the lane's 120 hours of waiting), of which 8.9 hours are beyond 60 minutes. With a 60-minute threshold, about 14 hours stay busy-waiting and about 8.9 hours become zero-interaction; at today's 300 s per hop that is about 107 fewer round trips over the sample period (8.9 × 12). Counting timed-out waits only, it is 8.7 hours and about 104 round trips; the order of magnitude is the same.
+
+Correction: in the discussion of 2026-12-17 it was said that "Tier 2 and a longer hop differ only in the number of round trips". That is not accurate. After the lane switch and the end of the turn the member shows `↻ Running a job`, not `Working ◔`.
 
 ### 5.4 Tier 3: automatic safety net
 
 Not implemented. In the wait branch, on top of the shared base: when the task is `manual`, past the threshold and not yet switched, perform the same switch as `watch`. No schema change, no wording change; the existing "or end your turn and rely on notify=on_exit" becomes true from that moment on.
 
 Open: whether the budget rule applies after the switch. If it does, waits are refused about 10 minutes past the threshold, with a wake-up guaranteed. If it is waived, waits are never refused and the model only gains an extra exit; that needs one more marker field.
+
+A new question the deadline brings (2026-12-17): with Tier 2 putting the deadline on `watch`, Tier 3's automatic switch has no model to state one. What the deadline is to be is settled together with Tier 2.
 
 ## 6. Where Tier 1 lands in the TUI
 
@@ -436,6 +520,11 @@ Not done:
 - **Replaying history** was not done. Rescanned by the Runtime's measure, the trigger set is the 14 tasks of section 2 (see the measure in section 6).
 - **A run at the real pace** (a 60-minute threshold, 5-minute hops) was not done. Item 9 is the same thing brought down to 90 s and 7 s, and its hop is not the production 5 minutes; what the Runtime and the service do when one hop really blocks for 5 minutes and a turn runs for an hour or two can only be learned by running at that pace.
 - **Rescan after shipping** (deep verification, part 3): P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof.
+- **Four gaps found in the review of 2026-12-17**, none closed yet. The first two are one real-path case and two unit assertions each, and the author suggests adding them before shipping; for the last two the author suggests recording them and leaving them.
+  - **An interrupt on the real path.** When a long wait is interrupted (`turn_cancelled`, `turn_failed`) the label is cleared, and in the code that is the same line as "the turn ended" ([live-sessions.ts](../runtime/src/client/live-sessions.ts) `:264`, execution.ts `:398-400`), but the real path has only run `turn_completed`. The live table's unit test asserts `turn_completed` and `settle` only; it does not assert `turn_cancelled`, `turn_failed` or `reset`.
+  - **"Typing one line" on the real path** (step 4 of the dynamic process in section 6). That part was written from reading the code: `submitInput` calls `releaseWait` (execution.ts `:1187`), the released wait returns `released` and is not added to the total (shell-tools.ts `:1032`, `:1531`), and the label stays until the model's next move. No test has driven a real input and then checked the label. It is the one thing a person does with this feature.
+  - **The resend branch after the event queue reaches 128 entries** (execution.ts `:465-489`, `:512-528`). It is an existing mechanism, and no case in the runtime tests reaches it; a long wait passes through it only when its report is squeezed out. If it fails, the label is one hop late, 5 minutes at most.
+  - **A context compaction during a long wait.** By reading the code, compaction is not a tool call and only emits `context_compacted` ([turn-runner.ts](../runtime/src/core/turn-runner.ts) `:738`, `:915`, `:1653`); neither `trackLongWait` nor the live table handles it, and the label stays. There is no test.
 
 Environment note: the runtime's `http-proxy.test.js` case "routes via HTTP_PROXY and respects NO_PROXY" fails in this machine's shell, because the shell exports a lowercase `no_proxy=127.0.0.1,localhost,::1` and the test only clears uppercase `NO_PROXY`; it passes under `env -u no_proxy`. It is unrelated to this change.
 
@@ -451,11 +540,22 @@ Settled (2026-12-16):
 6. The team panel's `Members` line shows no waiting count (2026-12-16): that panel cannot be reached in the production interface, so the count would be visible in tests only.
 7. The top bar's `● N Working` and the team row's `● N` measure different things (section 6, "Side effects"): accepted as they are (2026-12-16). The first answers "how many members are still in a turn", the second "how many members are getting work done".
 
+Settled (2026-12-17):
+
+8. The hole in Tier 2 is closed by giving `watch` a deadline, not by lengthening the `manual` hop (5.3).
+9. The model states the deadline, and one is at most 6 hours; the work may be run again, but it cannot stay in the background for an unlimited time.
+10. Terminate at the deadline, then notify the model through the existing mechanism; no separate "wake without terminating".
+11. The deadline is not shown on any page.
+12. Tier 2 is filed and Tier 1 comes first.
+
 Still open:
 
 1. When Tier 1 ships. The code is committed locally in RindTest only; not pushed, not deployed, and production was not restarted.
-2. Whether Tier 2's global schema change is acceptable.
-3. Whether the budget rule applies after Tier 3's lane switch.
+2. Whether and when Tier 2 is built.
+3. Whether Tier 2's global schema change is acceptable (5.3, "The change to the tool description").
+4. Whether the author's proposals in Tier 2's design are confirmed (5.3, "Design"): only a task waited on past the threshold can be watched; the deadline is required, counted from the call, at least 60 seconds; one deadline per task; no cap on running it again.
+5. Tier 3: whether the budget rule applies after the lane switch; what the deadline is to be for an automatic switch.
+6. Deep verification: whether a run at the real pace is made (section 7; the author suggests not); which of the four gaps of 2026-12-17 in section 7 are closed; the rescan after shipping waits for the shipping date.
 
 ## 9. Reproducing the numbers
 
@@ -464,6 +564,8 @@ Session list: the first 8 characters of the session name are ≥ `20261001`, and
 Per task: the `bash` line gives the task id and the notify (default `on_exit`); for `task_control` lines with `args.action === "wait"` the duration is `ts_end - ts_start`; the final status is the last record for that task in `tasks.jsonl`.
 
 The total waiting time for ≥60 min comes from a follow-up scan (2026-12-16 12:22, UTC+8): the same session list and the same per-task measure, adding up the durations of a task's `wait` calls. In the `manual` lane the 14 tasks waited on ≥60 min total 22.9 hours, of which 8.9 hours are beyond 60 minutes; their final statuses are 10 completed, 2 timed out, 2 failed. The 9 `on_exit` tasks total 16.8 hours; all were started on 2026-12-12 or earlier, and all completed. In the same scan the `manual` tasks waited on ≥30 min are 33 tasks / 35.7 hours / 29.7%, matching section 2.
+
+The numbers for the state of things in 5.3 come from one scan on 2026-12-17 14:22 (UTC+8): read-only, streamed, and keeping only a few small fields per task. The session list is the sessions whose name starts with 8 characters ≥ `20261001` and that have a `tasks.jsonl` (7,895, 1,496,318 lines, none unparseable); each task is its last record (no task has a non-terminal record after a terminal one); "went to the background" is `handoff === true`; "terminated by a deadline" is a `reason` that starts with `Runtime deadline exceeded`; "the process is alive" is that `/proc/<pid>` exists and the process start time is within 15 seconds of the task's `started_at`.
 
 The numbers by the Runtime's measure come from a rescan on 2026-12-16 14:22 (UTC+8): same session list, same per-task measure, counting only `wait` calls whose `result.data.return_reason` is `"yield_timeout"`. All 14 `manual` tasks waited on ≥60 min cross the line, with 22.7 hours of timed-out waiting in total. The 9 `on_exit` tasks all cross it too, but they all predate `WAIT_TIMEOUT_BUDGET` (introduced on 2026-12-15 in `332f89fe`), under which an `on_exit` task can add up at most 10 minutes of timed-out waiting.
 
