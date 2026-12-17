@@ -158,7 +158,10 @@ export async function startQuestionFixtureProvider({ questionAtRequest = 1 } = {
 // tasks through task_control (LIST), and whether it finishes with a delivery report
 // (REPORT). WORK=s is a member that only works: its first reply comes s seconds later,
 // as a model that thinks for that long. A prompt with none of LOOP, OTHER and WORK gets
-// a plain reply at once. Every decision is read off the conversation itself, never off a
+// a plain reply at once. A line that says STEPIN=OTHER, STEPIN=WAIT or STEPIN=LIST is a
+// person stepping in while the member waits: once the member has read it, it moves on to
+// other work, goes straight back to one wait, or lists its tasks through task_control, and
+// then it is done. Every decision is read off the conversation itself, never off a
 // request count, so each session is independent.
 export async function startWaitLoopFixtureProvider({ script }) {
   const seenRequests = [];
@@ -178,9 +181,10 @@ export async function startWaitLoopFixtureProvider({ script }) {
       movesOn: prompt.includes("OTHER"),
       lists: prompt.includes("LIST"),
       reports: prompt.includes("REPORT"),
+      stepIn: /STEPIN=(OTHER|WAIT|LIST)/.exec(prompt)?.[1] || "",
     };
   };
-  const nextCall = (msgs, { waits, again, hop, movesOn, lists, reports, work }) => {
+  const nextCall = (msgs, { waits, again, hop, movesOn, lists, reports, work, stepIn }) => {
     if (waits === 0 && !movesOn && !work) return null;
     const calls = msgs
       .filter(m => m.role === "assistant" && Array.isArray(m.tool_calls))
@@ -193,10 +197,12 @@ export async function startWaitLoopFixtureProvider({ script }) {
       }
     };
     const holds = calls.some(c => c.function?.name === "bash" && /HELD_JOB/.test(String(argsOf(c).command || "")));
-    const taskControls = calls.filter(c => c.function?.name === "task_control");
-    const waitsDone = taskControls.filter(c => argsOf(c).action === "wait").length;
-    const movedOn = calls.some(c => c.function?.name === "bash" && !/HELD_JOB/.test(String(argsOf(c).command || "")));
-    const listed = taskControls.some(c => argsOf(c).action === "list");
+    const isOther = c => c.function?.name === "bash" && !/HELD_JOB/.test(String(argsOf(c).command || ""));
+    const isWait = c => c.function?.name === "task_control" && argsOf(c).action === "wait";
+    const isList = c => c.function?.name === "task_control" && argsOf(c).action === "list";
+    const waitsDone = calls.filter(isWait).length;
+    const movedOn = calls.some(isOther);
+    const listed = calls.some(isList);
     // What the waits got back. A wait shows the model the job's output and, while the job runs,
     // a line saying the command is still running (result-normalizer.ts); once a wait came back
     // without that line the job has ended, and the member waits no more, whatever the count
@@ -216,28 +222,38 @@ export async function startWaitLoopFixtureProvider({ script }) {
           },
         };
       }
-      if (!jobEnded && (waitsDone < waits || (movedOn && waitsDone < waits + again))) {
-        const taskId = (JSON.stringify(msgs.filter(m => m.role === "tool")).match(/task_[0-9a-f]{32}/) || [])[0];
-        return {
-          id: `call-wait-${waitsDone}`,
-          name: "task_control",
-          arguments: { action: "wait", task_id: taskId, wait_ms: hop },
-        };
+      const waitCall = () => ({
+        id: `call-wait-${waitsDone}`,
+        name: "task_control",
+        arguments: {
+          action: "wait",
+          task_id: (JSON.stringify(msgs.filter(m => m.role === "tool")).match(/task_[0-9a-f]{32}/) || [])[0],
+          wait_ms: hop,
+        },
+      });
+      // Other work that takes over a second, so the turn is still running well after it began.
+      const otherCall = () => ({
+        id: "call-other",
+        name: "bash",
+        arguments: {
+          command: `"${process.execPath.replace(/\\/g, "/")}" -e "setTimeout(() => console.log('moved on'), 1200)"`,
+        },
+      });
+      const listCall = () => ({ id: "call-list", name: "task_control", arguments: { action: "list" } });
+      // A person stepped in. What the member does about it is said on the line, once; calls
+      // made before the member read the line do not count as doing it.
+      if (stepIn) {
+        const lineAt = msgs.findIndex(m => m.role === "user" && /STEPIN=/.test(shown(m)));
+        const since = predicate =>
+          msgs.slice(lineAt + 1).some(m => m.role === "assistant" && (m.tool_calls || []).some(predicate));
+        if (stepIn === "OTHER" && !since(isOther)) return otherCall();
+        if (stepIn === "WAIT" && !jobEnded && !since(isWait)) return waitCall();
+        if (stepIn === "LIST" && !since(isList)) return listCall();
+        return null;
       }
-      if (movesOn && !movedOn) {
-        // Other work that takes over a second, so the turn is still running well after it began.
-        const seconds = 1.2;
-        return {
-          id: "call-other",
-          name: "bash",
-          arguments: {
-            command: `"${process.execPath.replace(/\\/g, "/")}" -e "setTimeout(() => console.log('moved on'), ${seconds * 1000})"`,
-          },
-        };
-      }
-      if (lists && !listed) {
-        return { id: "call-list", name: "task_control", arguments: { action: "list" } };
-      }
+      if (!jobEnded && (waitsDone < waits || (movedOn && waitsDone < waits + again))) return waitCall();
+      if (movesOn && !movedOn) return otherCall();
+      if (lists && !listed) return listCall();
     }
     if (reports && !calls.some(c => c.function?.name === "report")) {
       return {

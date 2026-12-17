@@ -264,3 +264,235 @@ test("Shared Runtime: a member held in a wait loop, in a session no window has o
   assert.equal(sessions.length, 5);
   assert.ok(sessions.every(item => item.longWait == null), "nothing is waiting now");
 });
+
+// The setting of the test above, for the cases in which a person steps into a wait: a shared
+// Runtime with the long-wait threshold at 1.5 s, the fixture model, and an observer that plays
+// the agents service. A session is created by a window that closes again, so nothing has it
+// open when the member is woken.
+async function observeLongWaits(t) {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-long-wait-"));
+  const rindHome = path.join(tmp, "home");
+  const workspace = path.join(tmp, "workspace");
+  const { script } = await writeHeldJob(path.join(tmp, "HELD_JOB.mjs"), path.join(tmp, "held-done.txt"));
+  await mkdir(rindHome, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  const prevHome = process.env.RIND_HOME;
+  const prevThreshold = process.env.RIND_LONG_WAIT_MS;
+  process.env.RIND_HOME = rindHome;
+  process.env.RIND_LONG_WAIT_MS = "1500";
+  const fixture = await startWaitLoopFixtureProvider({ script });
+  await configureFixtureHome(rindHome, fixture.baseUrl);
+  const server = await startSharedServer({ rindHome });
+  t.after(async () => {
+    await server.close().catch(() => {});
+    await fixture.close().catch(() => {});
+    if (prevHome === undefined) delete process.env.RIND_HOME;
+    else process.env.RIND_HOME = prevHome;
+    if (prevThreshold === undefined) delete process.env.RIND_LONG_WAIT_MS;
+    else process.env.RIND_LONG_WAIT_MS = prevThreshold;
+    await rm(tmp, { recursive: true, force: true });
+  });
+  const token = (await readFile(server.paths.token, "utf8")).trim();
+  const createSession = async () => {
+    const window = await connectPeer(server.paths.endpoint, token);
+    try {
+      await window.request("initialize", {});
+      const sessionId = (await window.request("session/create", { workspace_root: workspace })).session_id;
+      await window.request("session/prompt", { session_id: sessionId, input: "Turn one" });
+      await window.wait(m => m.event?.event?.type === "turn_completed" && m.event.session_id === sessionId);
+      // The observer's copy of that turn is complete before the session is handed back, so
+      // nothing of it can turn up after a delivery and pass for the woken turn's.
+      await observer.wait(m => m.event?.event?.type === "turn_completed" && m.event.session_id === sessionId);
+      return sessionId;
+    } finally {
+      window.close();
+    }
+  };
+  const observer = await connectPeer(server.paths.endpoint, token);
+  t.after(() => observer.close());
+  await observer.request("runtime/observe", {});
+
+  // What the observer was told about one session: where in its log each message is, when it
+  // arrived, and what it said.
+  const eventsOf = (sessionId, type) =>
+    observer.messages
+      .map((message, index) => ({ index, at: observer.arrived[index], event: message.event?.event, envelope: message.event }))
+      .filter(item => item.event?.type === type && item.envelope?.session_id === sessionId)
+      .map(item => ({ index: item.index, at: item.at, type, event: item.event }));
+  const reports = sessionId =>
+    eventsOf(sessionId, "long_wait_changed").map(item => ({
+      at: item.at,
+      waits: Array.isArray(item.event.long_wait) ? item.event.long_wait : [],
+    }));
+  // Shape only: the task id and the milliseconds differ from run to run.
+  const shape = sessionId => reports(sessionId).map(item => item.waits.map(wait => wait.timed_out_waits));
+  // How the turn that was woken last ended, and when: the first end of a turn among the
+  // messages the observer has received since that delivery. Nothing before them belongs to it.
+  const turnEnd = sessionId => {
+    const from = wokenFrom.get(sessionId) ?? 0;
+    return ["turn_completed", "turn_failed", "turn_cancelled"]
+      .flatMap(type => eventsOf(sessionId, type))
+      .filter(item => item.index >= from)
+      .sort((x, y) => x.at - y.at)[0];
+  };
+  // When the turn that was woken last ended, if it has; with a type, only if it ended that way.
+  const turnEndedAt = (sessionId, type) => {
+    const end = turnEnd(sessionId);
+    return end && end.type === type ? end.at : undefined;
+  };
+  // Every state the session list was pushed in for one session.
+  const listStates = sessionId =>
+    observer.messages
+      .map((message, index) => ({ at: observer.arrived[index], message }))
+      .filter(item => item.message.event?.kind === "runtime" && item.message.event.type === "sessions_changed")
+      .map(item => ({
+        at: item.at,
+        entry: (item.message.event.sessions || []).find(item2 => item2.id === sessionId),
+      }))
+      .filter(item => item.entry);
+  const until = async (predicate, what) => {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(false, `Timed out waiting for ${what}.`);
+  };
+  // Where the observer's log stood when each session was last woken by a delivery: every
+  // message from there on was sent after it.
+  const wokenFrom = new Map();
+  // The agents service replays a team delivery into the session; nothing else wakes it.
+  const deliver = async (sessionId, text) => {
+    wokenFrom.set(sessionId, observer.messages.length);
+    await observer.request("rind/session/deliver", { session_id: sessionId, text });
+  };
+  // The moment of the first request that showed the model a text and, when given, the result
+  // of one of its calls: when it was first in a position to decide what to do next.
+  const promptOf = body => JSON.stringify((Array.isArray(body.messages) ? body.messages : []).filter(m => m.role === "user"));
+  const firstSaw = (text, callId) => {
+    const index = fixture.seenRequests.findIndex(
+      body =>
+        promptOf(body).includes(text) &&
+        (!callId || (body.messages || []).some(m => m.role === "tool" && m.tool_call_id === callId)),
+    );
+    return index < 0 ? undefined : fixture.requestTimes[index];
+  };
+  return { fixture, observer, createSession, eventsOf, reports, shape, turnEndedAt, turnEnd, listStates, until, deliver, firstSaw };
+}
+
+test("Shared Runtime: a long wait that is interrupted is cleared with the turn, and nothing is reported after it", async t => {
+  const { fixture, observer, createSession, reports, shape, turnEnd, listStates, until, deliver } = await observeLongWaits(t);
+  const sessionId = await createSession();
+  await deliver(sessionId, "Wait for the job. LOOP=20");
+  await until(() => shape(sessionId).length === 1, "the report at the threshold");
+  assert.deepEqual(shape(sessionId), [[2]]);
+
+  // A person stops it the way the agents service does (ipc.ts): session/cancel, to the shared host.
+  await observer.request("session/cancel", { session_id: sessionId });
+  await until(() => shape(sessionId).length === 2, "the clearance");
+  await until(() => turnEnd(sessionId) !== undefined, "the turn to end");
+  // More than two hops: a report that came now would be a late one.
+  await new Promise(resolve => setTimeout(resolve, 2500));
+
+  assert.deepEqual(shape(sessionId), [[2], []], "cleared once, and never reported again");
+  const end = turnEnd(sessionId);
+  assert.equal(end.type, "turn_cancelled", "the turn was cancelled, and nothing else ended it");
+  const apart = Math.abs(reports(sessionId)[1].at - end.at);
+  assert.ok(apart < 1500, `the clearance belongs to the interruption (${apart}ms apart)`);
+  assert.equal(
+    fixture.requestTimes.filter(at => at > end.at).length,
+    0,
+    "the model was asked nothing after the interruption",
+  );
+  const last = listStates(sessionId).at(-1).entry;
+  assert.equal(last.turn, "idle");
+  assert.equal(last.longWait ?? null, null, "the session list shows nothing once the turn is over");
+  assert.doesNotMatch(JSON.stringify(fixture.seenRequests), /long_wait|waited_ms|timed_out_waits|wait_timed_out/);
+});
+
+test("Shared Runtime: a line typed during a long wait releases the wait and clears nothing by itself; the label then follows what the member does about the line", async t => {
+  const { fixture, observer, createSession, eventsOf, reports, shape, turnEndedAt, listStates, until, deliver, firstSaw } = await observeLongWaits(t);
+  // Each of these turns is meant to run to its end.
+  const ended = sessionId => turnEndedAt(sessionId, "turn_completed");
+  // A 4 s hop is already past the 1.5 s threshold, and when the line lands the wait it lands
+  // in has about 3 s to go and has lasted about 1 s. "Released at once" and "ran until it
+  // timed out" are then far apart, and so are "the released wait counts" and "it does not".
+  let ref = 0;
+  const stepIn = async (sessionId, what) => {
+    // The tag tells this session's requests apart in what the fixture has seen.
+    const tag = `REF=${++ref}`;
+    await deliver(sessionId, `Wait for the job. LOOP=20 HOP=4000 ${tag}`);
+    // The report comes with the result of the first wait, and the next wait starts as soon as
+    // the fixture has answered the request that follows it.
+    await until(() => firstSaw(tag, "call-wait-0") !== undefined, "the model to be shown the result of its first wait");
+    await until(() => shape(sessionId).length === 1, "the report at the threshold");
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const typedAt = Date.now();
+    // The way the agents service passes a line on (adapters/rind.ts): rind/session/steer.
+    await observer.request("rind/session/steer", { session_id: sessionId, input: `Step in now. STEPIN=${what}` });
+    await until(() => eventsOf(sessionId, "wait_released").length === 1, "the Runtime to say the wait was released");
+    // The member is first in a position to act on the line in the request that shows it.
+    const line = `STEPIN=${what}`;
+    await until(() => firstSaw(line) !== undefined, "the member to read the line");
+    const sawAt = firstSaw(line);
+    const after = sawAt - typedAt;
+    assert.ok(
+      after >= 0 && after < 1000,
+      `the wait was released at once: the member read the line ${after}ms after it was typed, not a hop later`,
+    );
+    return { typedAt, sawAt, line };
+  };
+  const nothingLeft = sessionId => {
+    const last = listStates(sessionId).at(-1).entry;
+    assert.equal(last.turn, "idle");
+    assert.equal(last.longWait ?? null, null, "the session list shows nothing once the turn is over");
+  };
+
+  // 1) The member reads the line and moves on to other work. The label stays through the
+  //    release and goes with the other work, not with the line.
+  const movesOn = await createSession();
+  const a = await stepIn(movesOn, "OTHER");
+  await until(() => ended(movesOn) !== undefined, "the end of the turn");
+  assert.deepEqual(shape(movesOn), [[1], []]);
+  assert.ok(reports(movesOn)[1].at >= a.sawAt, "nothing was cleared before the member acted on the line");
+  assert.ok(ended(movesOn) - reports(movesOn)[1].at > 800, "the clearance belongs to the other work, which outlasts it");
+  nothingLeft(movesOn);
+
+  // 2) The member goes straight back to a wait. The label never leaves, and the next report
+  //    is the hop after.
+  const backToWait = await createSession();
+  const b = await stepIn(backToWait, "WAIT");
+  await until(() => ended(backToWait) !== undefined, "the end of the turn");
+  assert.deepEqual(shape(backToWait), [[1], [2], []]);
+  assert.ok(reports(backToWait)[1].at - b.sawAt >= 3500, "the refresh carries the next whole hop");
+  const waited = reports(backToWait)[1].waits[0].waited_ms;
+  assert.ok(
+    waited >= 7700 && waited <= 8500,
+    `two whole hops are counted and the released one is not: ${waited}ms`,
+  );
+  assert.ok(
+    Math.abs(reports(backToWait)[2].at - ended(backToWait)) < 1500,
+    "the only clearance belongs to the end of the turn",
+  );
+  nothingLeft(backToWait);
+
+  // 3) The member only lists its tasks. That changes nothing, and the label goes with the end
+  //    of the turn.
+  const lists = await createSession();
+  const c = await stepIn(lists, "LIST");
+  await until(() => ended(lists) !== undefined, "the end of the turn");
+  assert.deepEqual(shape(lists), [[1], []]);
+  // The member was shown the list's result in the request that ended the turn: the label was
+  // still up then, so the list did not clear it.
+  assert.ok(
+    reports(lists)[1].at >= firstSaw(c.line, "call-list"),
+    "the label outlived the list: it was cleared only with the turn",
+  );
+  assert.ok(
+    Math.abs(reports(lists)[1].at - ended(lists)) < 1500,
+    "the clearance belongs to the end of the turn",
+  );
+  nothingLeft(lists);
+
+  assert.doesNotMatch(JSON.stringify(fixture.seenRequests), /long_wait|waited_ms|timed_out_waits|wait_timed_out/);
+});

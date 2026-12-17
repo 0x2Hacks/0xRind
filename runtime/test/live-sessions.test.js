@@ -125,6 +125,22 @@ test("createLiveSessions carries a long wait from long_wait_changed, for exactly
   live.settle(SESSION);
   assert.equal(entry().longWait, null, "settle ends the turn, and with it the wait");
 
+  // A turn that is cancelled or fails ends the wait the same way, and so does a reset.
+  for (const [type, field] of [
+    ["turn_cancelled", "reason"],
+    ["turn_failed", "error"],
+  ]) {
+    push({ type: "turn_started" });
+    push({ type: "long_wait_changed", long_wait: waited(13) });
+    assert.deepEqual(entry().longWait, waited(13));
+    push({ type, [field]: "stopped" });
+    assert.equal(entry().longWait, null, `${type} ends the turn, and with it the wait`);
+  }
+  push({ type: "turn_started" });
+  push({ type: "long_wait_changed", long_wait: waited(13) });
+  live.reset();
+  assert.equal(entry().longWait, null, "a reset leaves no turn, and so no wait");
+
   // A malformed report never reaches the table.
   push({ type: "turn_started" });
   push({ type: "long_wait_changed" });
