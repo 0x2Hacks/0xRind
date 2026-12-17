@@ -1,6 +1,6 @@
 # RindTest: Long Waits on `notify=manual` Tasks — Problem Archive and Safety Nets (2026-12-16)
 
-> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; not pushed, not deployed, not shipped — shipping is a separate decision. The six interface decisions were settled on 2026-12-16; see section 6. Tier 2's design was filed on 2026-12-17 (section 5.3) and is not implemented; Tier 3 has not started, and its section is still a proposal. Of the three parts of deep verification, part 1 (the whole chain, real, all three parts together) and part 2 (a slower pace, a longer run) are done and part 3 is not; see section 7. Of the four gaps found in the review of 2026-12-17, the first two (an interrupt and a typed line on the real path) were closed the same day (section 7, item 10); the other two are on record.
+> Status: Tier 1 (observation) is implemented and tested, and is committed locally in the RindTest repository together with this document; on 2026-12-17 shipping was decided, and the sync, the rebuild and the restart have not been run yet — the time is to be recorded in section 8 once they have. The six interface decisions were settled on 2026-12-16; see section 6. Tier 2's design was filed on 2026-12-17 (section 5.3), is not implemented, and the same day it was decided to stay on file and not be built; Tier 3 has not started, and its section is still a proposal. Of the three parts of deep verification, part 1 (the whole chain, real, all three parts together) and part 2 (a slower pace, a longer run) are done, and part 3 waits for the shipping to be finished; see section 7. Of the four gaps found in the review of 2026-12-17, the first two (an interrupt and a typed line on the real path) were closed the same day (section 7, item 10); the other two were decided to stay on record and not be closed.
 
 ## 1. The problem
 
@@ -116,7 +116,7 @@ The interface effect is in section 6.
 
 ### 5.3 Tier 2: a way out
 
-Not implemented. Filed on 2026-12-17: the design was discussed for one round and is recorded here; Tier 1 comes first, and whether and when Tier 2 is built is a separate decision. The goal is unchanged: past the threshold, tell the model the truth and offer an action with a deadline that switches lanes in place. If the model never calls it, nothing changes.
+Not implemented. Filed on 2026-12-17: the design was discussed for one round and is recorded here; the same day it was decided that Tier 1 ships and Tier 2 stays on file and is not built (section 8, settled items 14 and 15). The goal is unchanged: past the threshold, tell the model the truth and offer an action with a deadline that switches lanes in place. If the model never calls it, nothing changes.
 
 Where it comes from:
 
@@ -140,7 +140,7 @@ Settled (2026-12-17, the user):
 2. **The model states the deadline, and one deadline is at most 6 hours.** If the work is not done the model may run it again, but it cannot stay in the background for an unlimited time.
 3. **Terminate at the deadline, then notify the model**, so that it knows and can act. No separate "wake without terminating" mechanism: that would add a branch to `deliver()`, which every `on_exit` task shares, plus a second set of notification markers, putting every wake-up at risk.
 4. **The deadline is not shown on any page.**
-5. **File it, and do Tier 1 first.** Whether and when Tier 2 is built is a separate decision.
+5. **File it, and do Tier 1 first.** Whether and when Tier 2 is built is a separate decision. Later the same day it was settled: Tier 1 ships, and Tier 2 stays on file and is not built (section 8, settled items 14 and 15).
 
 Design (the author's proposal; everything beyond the five points above awaits the user's confirmation):
 
@@ -527,9 +527,9 @@ One existing constraint is recorded as well, for whoever writes such a test next
 Not done:
 
 - **Replaying history** was not done. Rescanned by the Runtime's measure, the trigger set is the 14 tasks of section 2 (see the measure in section 6).
-- **A run at the real pace** (a 60-minute threshold, 5-minute hops) was not done. Item 9 is the same thing brought down to 90 s and 7 s, and its hop is not the production 5 minutes; what the Runtime and the service do when one hop really blocks for 5 minutes and a turn runs for an hour or two can only be learned by running at that pace.
-- **Rescan after shipping** (deep verification, part 3): P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof.
-- **Four gaps found in the review of 2026-12-17.** The first two were closed the same day (item 10) and are kept below as a record; the last two are not closed, and the author suggests recording them and leaving them.
+- **A run at the real pace** (a 60-minute threshold, 5-minute hops) was not done. Item 9 is the same thing brought down to 90 s and 7 s, and its hop is not the production 5 minutes; what the Runtime and the service do when one hop really blocks for 5 minutes and a turn runs for an hour or two can only be learned by running at that pace. On 2026-12-17 it was decided not to make it (settled item 17).
+- **Rescan after shipping** (deep verification, part 3): P50, P90 and the "≥30 min share" must not move; that is what "did not break it" means. Tier 1 changes nothing the model sees, so this is a safety check, not a proof. Shipping Tier 1 was decided (settled item 14); the rescan is made once the shipping is finished, counted from the shipping time recorded in section 8.
+- **Four gaps found in the review of 2026-12-17.** The first two were closed the same day (item 10) and are kept below as a record; the last two are not closed: on 2026-12-17 it was decided to keep them on record (settled item 16).
   - **An interrupt on the real path** (closed; item 10). When a long wait is interrupted (`turn_cancelled`, `turn_failed`) the label is cleared, and in the code that is the same line as "the turn ended" ([live-sessions.ts](../runtime/src/client/live-sessions.ts) `:264`, execution.ts `:398-400`). Until then the real path had only run `turn_completed`, and the live table's unit test asserted `turn_completed` and `settle` only.
   - **"Typing one line" on the real path** (closed; item 10). Step 4 of the dynamic process in section 6 had been written from reading the code: `submitInput` calls `releaseWait` (execution.ts `:1187`), the released wait returns `released` and is not added to the total (shell-tools.ts `:1032`, `:1531`), and the label stays until the model's next move. No test had driven a real input and then checked the label. It is the one thing a person does with this feature.
   - **The resend branch after the event queue reaches 128 entries** (execution.ts `:465-489`, `:512-528`). It is an existing mechanism, and no case in the runtime tests reaches it; a long wait passes through it only when its report is squeezed out. If it fails, the label is one hop late, 5 minutes at most.
@@ -556,16 +556,16 @@ Settled (2026-12-17):
 10. Terminate at the deadline, then notify the model through the existing mechanism; no separate "wake without terminating".
 11. The deadline is not shown on any page.
 12. Tier 2 is filed and Tier 1 comes first.
-13. The first two review gaps are closed: an interrupt on the real path, a typed line on the real path, and three assertions in the live table (section 7, item 10). Whether the last two are closed as well has not been decided separately; they stay as the author suggests, on record only.
+13. The first two review gaps are closed: an interrupt on the real path, a typed line on the real path, and three assertions in the live table (section 7, item 10). The last two stay on record and are not closed; see item 16.
+14. Tier 1 ships. Production was at `332f89fe`, 7 commits behind RindTest; syncing to `/home/wesley/rind`, rebuilding and restarting are done by the user. Shipping time: to be recorded (filled in once it has been done; the rescan of deep verification, part 3, is counted from it).
+15. Tier 2 stays on file and is not built. The design in 5.3, the change to the tool description and the author's proposals stay as filed; the three earlier open questions — whether Tier 2 is built, whether the change to the tool description is accepted, whether the proposals are confirmed — are settled by this.
+16. The last two review gaps stay on record and are not closed (section 7, "Not done").
+17. No run at the real pace (section 7, "Not done").
 
 Still open:
 
-1. When Tier 1 ships. The code is committed locally in RindTest only; not pushed, not deployed, and production was not restarted.
-2. Whether and when Tier 2 is built.
-3. Whether Tier 2's global schema change is acceptable (5.3, "The change to the tool description").
-4. Whether the author's proposals in Tier 2's design are confirmed (5.3, "Design"): only a task waited on past the threshold can be watched; the deadline is required, counted from the call, at least 60 seconds; one deadline per task; no cap on running it again.
-5. Tier 3: whether the budget rule applies after the lane switch; what the deadline is to be for an automatic switch.
-6. Deep verification: whether a run at the real pace is made (section 7; the author suggests not); whether the last two of the four gaps of 2026-12-17 in section 7 are closed as well (the first two are; see settled item 13); the rescan after shipping waits for the shipping date.
+1. After the shipping is finished: record the shipping time in settled item 14, then make the rescan of deep verification, part 3 (section 7, "Not done").
+2. Tier 3: whether the budget rule applies after the lane switch; what the deadline is to be for an automatic switch. Tier 2 stays on file and is not built, and these two stay on file with it.
 
 ## 9. Reproducing the numbers
 
