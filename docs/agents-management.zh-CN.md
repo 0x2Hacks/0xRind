@@ -178,7 +178,7 @@ Rind 并非单一进程：Agent、任务与共享 Runtime 在后台常驻运行�
 | 返回刚才的会话 | 在 Agents 侧栏按 `esc` | 重新回到刚才离开的那一个会话（`esc back to conversation`）。 |
 | 切换到其他会话 | 在目标会话上按 `Enter` | 原地替换当前屏幕会话，窗口绝不层层堆叠。 |
 | 离开 Rind 窗口 | 空闲时连按两次 `ctrl+c` · `/exit` | 关闭所有 Rind 窗口；后台 Agent、任务与共享 Runtime **继续运行**，最后一个窗口退出时会提示仍有几项工作在后台运行。 |
-| 停止所有后台工作 | Agents › **Background** › Stop all agents and leave Rind · `rind agents stop --all` | 取消托管任务与运行中轮次，随后停止共享 Runtime 与管理服务并关闭所有窗口；团队、任务记录与会话历史全部保留。 |
+| 停止所有后台工作 | Agents › **Background** › Stop all agents and leave Rind · `rind agents stop --all` | 取消托管任务、运行中轮次与共享 Runtime 里的后台任务，随后停止共享 Runtime 与管理服务并关闭所有窗口；团队、任务记录与会话历史全部保留。 |
 
 `ctrl+c` 始终优先处理最紧迫的当前动作：
 
@@ -192,7 +192,7 @@ Rind 并非单一进程：Agent、任务与共享 Runtime 在后台常驻运行�
 
 **Background** 页面集中展示离开窗口后仍在运行的一切：**Running now** 列出共享 Runtime 中所有运行中的轮次、任务及后台作业；其下展示待确认运行以及两个后台服务的 PID 与运行时长。在服务行按 `Enter` 查看最近日志；检测到新版本安装后，管理服务会提供 **Restart to load the update**（不中断运行中会话，窗口平滑重连）；共享 Runtime 则在所有窗口关闭且空闲后自动更新。底部 `[ Stop all agents… ]` 按钮（快捷键 `S`）默认聚焦 Cancel，明确列出将被停止的运行项与保留的数据，确认后执行 **Stop all agents and leave Rind**。
 
-`rind agents stop` 仅在无运行任务时停止两个后台服务（否则列出活跃工作并以状态码 1 退出）；加上 `--all` 才会一并停止运行中的 Agent，且绝不会为了停止而先把未运行的服务拉起。
+`rind agents stop` 仅在无运行任务时停止两个后台服务——管理服务手里没有运行中的 run，共享 Runtime 里也没有后台任务（不管在哪个会话、模型要求以哪种方式获知结束）；否则列出活跃工作并以状态码 1 退出。Runtime 在运行却答不上来时按「忙」处理，不会在拿不准时停掉任何东西。加上 `--all` 才会一并停止运行中的 Agent 和它们的后台任务，且绝不会为了停止而先把未运行的服务拉起。
 
 ### 更新与后台服务指纹
 

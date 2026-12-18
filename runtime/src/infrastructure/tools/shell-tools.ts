@@ -1070,6 +1070,16 @@ export class ProcessSupervisor {
     return out.sort((a, b) => b.waited_ms - a.waited_ms);
   }
 
+  // The tasks this worker is running in the background right now, across every conversation and
+  // both ways the model asked to be told of their end. It is read off the table close() ends,
+  // and each is in the shape rind/task/list gives.
+  runningTasks(): Record<string, unknown>[] {
+    this.retireFinished();
+    return Array.from(this.processes.values())
+      .filter(record => record.handed_off && !TERMINAL_STATES.has(record.status))
+      .map(record => publicTask(taskSnapshot(record)));
+  }
+
   async monitorTasks(
     sessionId: string,
     pageToken?: string | null,
@@ -1859,6 +1869,10 @@ export class ShellTools {
     preloadedRecords?: Record<string, Record<string, unknown>>,
   ): Promise<Record<string, unknown>> {
     return await this.supervisor.monitorTasks(sessionId, pageToken, preloadedRecords);
+  }
+
+  runningTasks(): Record<string, unknown>[] {
+    return this.supervisor.runningTasks();
   }
 
   async maintainAndLoadRelevantTasks(

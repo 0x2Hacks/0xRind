@@ -8,6 +8,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { removeRindHome } from "./helpers/rind-home.js";
 import { connectSharedRuntime } from "../../runtime/dist/client/shared-runtime.js";
+import { heldJob, lastTaskRecord, runtimeWithToolCalls, unansweringRuntime, until } from "../../runtime/test/helpers/background-runtime.mjs";
 import { managerWorkspace, openAgentChat } from "../lib/agents-commands.js";
 
 const rindBin = fileURLToPath(new URL("../bin/rind.js", import.meta.url));
@@ -66,6 +67,61 @@ test("rind agents stop also stops a shared Runtime that only plain conversations
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.equal(host, null, "the shared Runtime is still running");
+});
+
+// A shared Runtime in `home` whose model starts one held job in the background and ends its turn.
+async function runtimeWithBackgroundJob(t, home) {
+  const job = await heldJob(home, "HELD_JOB");
+  const runtime = await runtimeWithToolCalls(t, home, [
+    { id: "call-job", name: "bash", arguments: { command: job.command, notify: "manual", yield_time_ms: 0 } },
+  ], "Start the job.");
+  return { ...runtime, job };
+}
+
+test("rind agents stop, with no management service up, refuses while the Runtime runs a background task and stops once it has ended", { timeout: 90000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-agents-stop-task-"));
+  t.after(() => removeRindHome(home));
+  const { host, job } = await runtimeWithBackgroundJob(t, home);
+
+  // The conversation's turn is over and nothing waits on the job, so by the old count nothing works.
+  const refused = await rind(home, home, "agents", "stop");
+  assert.equal(refused.code, 1, refused.stderr);
+  assert.equal(refused.stdout, "1 background task is still running.\nRun `rind agents stop --all` to stop them too.\n");
+  assert.deepEqual(JSON.parse((await rind(home, home, "agents", "stop", "--json")).stdout), { stopped: false, working: 0, background_tasks: 1 });
+  // Nothing was stopped: the Runtime still answers, and the job still runs.
+  assert.deepEqual((await host.request("rind/tasks/running")).tasks.map(task => [task.notify, task.status]), [["manual", "running"]]);
+
+  // The job ends. The same command now stops the services.
+  await writeFile(job.doneFile, "done");
+  await until(async () => (await host.request("rind/tasks/running")).tasks.length === 0, "the job to end");
+  const stopped = await rind(home, home, "agents", "stop");
+  assert.equal(stopped.code, 0, stopped.stderr);
+  assert.match(stopped.stdout, /Stopped the background services/);
+});
+
+test("rind agents stop --all stops a Runtime that runs a background task, and the task's record says why", { timeout: 90000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-agents-stop-task-all-"));
+  t.after(() => removeRindHome(home));
+  const { host, sessionId } = await runtimeWithBackgroundJob(t, home);
+  const taskId = (await host.request("rind/task/list", { session_id: sessionId })).tasks[0].task_id;
+  const stopped = await rind(home, home, "agents", "stop", "--all");
+  assert.equal(stopped.code, 0, stopped.stderr);
+  assert.match(stopped.stdout, /Stopped the background services/);
+  const last = await lastTaskRecord(home, sessionId, taskId);
+  assert.deepEqual([last.status, last.reason], ["cancelled", "Worker shutting down"]);
+});
+
+test("rind agents stop stops nothing when the Runtime is up and did not say what it is running", { timeout: 60000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-agents-stop-unknown-"));
+  const stopHost = await unansweringRuntime(home);
+  t.after(stopHost);
+  t.after(() => removeRindHome(home));
+
+  // A stop that must end no task does not guess.
+  const refused = await rind(home, home, "agents", "stop");
+  assert.equal(refused.code, 1, refused.stderr);
+  assert.equal(refused.stdout, "The Runtime did not say whether background tasks are still running.\nRun `rind agents stop --all` to stop them too.\n");
+  assert.deepEqual(JSON.parse((await rind(home, home, "agents", "stop", "--json")).stdout), { stopped: false, working: 0, background_tasks: null });
 });
 
 test("openAgentChat creates the Manager private workspace directory before spawning in a fresh home", async t => {

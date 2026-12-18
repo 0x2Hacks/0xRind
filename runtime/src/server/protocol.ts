@@ -66,6 +66,7 @@ export const RuntimeMethod = {
   RIND_TASK_WAIT: runtimeMethods.taskWait,
   RIND_TASK_CANCEL: runtimeMethods.taskCancel,
   RIND_TASK_RELEASE_WAIT: runtimeMethods.taskReleaseWait,
+  RIND_TASKS_RUNNING: runtimeMethods.tasksRunning,
   RIND_GOAL_GET: runtimeMethods.goalGet,
   RIND_GOAL_SET: runtimeMethods.goalSet,
   RIND_GOAL_STATUS: runtimeMethods.goalStatus,

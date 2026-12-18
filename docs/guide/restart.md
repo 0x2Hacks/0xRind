@@ -10,7 +10,7 @@ There are new commits and the background services should run them, with as littl
 
 1. **Three processes stay in the background; the page is only a window onto them.** The management service (`agent-management/dist/server.js`) starts the shared Runtime host (`runtime/dist/client/shared-server.js`), which starts the worker (`runtime/dist/cli.js app-server --stdio`). They keep running when the `rind agents` page is left ([Back, leave and stop](../agents-management.md#back-leave-and-stop)).
 2. **Sync and build can be done at any time; they do not touch running processes.** Code a process has loaded does not change. From then on the old processes are a version behind the build on disk, and the page shows "update waiting".
-3. **Switching waits by default until nothing is working.** While an Agent is working, the product keeps the old processes ([Updates and background services](../agents-management.md#updates-and-background-services)), and `rind agents stop` refuses as well. With `--all` it stops the Agents too: on shutdown the worker terminates every task process it owns, the journal records `cancelled` (`User interrupted` or `Worker shutting down`), and the Agents concerned are then told the task ended and start a new turn.
+3. **Switching waits by default until nothing is working.** While an Agent is working, the product keeps the old processes ([Updates and background services](../agents-management.md#updates-and-background-services)), and `rind agents stop` refuses as well, as it does while the Runtime runs a background task in any conversation. With `--all` it stops the Agents too: on shutdown the worker terminates every task process it owns, the journal records `cancelled` (`User interrupted` or `Worker shutting down`), and the Agents concerned are then told the task ended and start a new turn.
 
 ## Steps
 
@@ -28,7 +28,7 @@ let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
 });'
 ~~~
 
-Both kinds count as "something is working": a session whose turn has not ended (`turn=running`), and a session whose turn has ended but that keeps a background task (`turn=idle background=1`). The check behind `rind agents stop` counts only the running runs the management service has on record (`workload()` in `ipc.ts`), not background tasks themselves, so look at both here. Looking only at whether session files were written recently misses the second kind.
+Both kinds count as "something is working": a session whose turn has not ended (`turn=running`), and a session whose turn has ended but that keeps a background task (`turn=idle background=1`). Looking only at whether session files were written recently misses the second kind. The listing has a third blind spot: `background=` holds only what the Runtime counts to call itself busy, a conversation waiting on a task, and not a task that nobody waits on (`notify: "manual"`, a dev server for instance). `rind agents stop` does count those: before it stops anything it asks the Runtime which background tasks are running, and it stops nothing when the Runtime is up and does not answer. When the build being replaced is older than that question (before 2026-12-18), the service that decides is still the old one and counts no background task, so `turn=idle background=0` on every line is then no promise that the stop is safe.
 
 ### 1. Sync
 
@@ -84,7 +84,11 @@ node frontend-cli/bin/rind.js agents stop
 ~~~
 
 - `Stopped the background services.`: stopped.
-- `N agents are still working. Wait for them, or stop all agents.`, exit code 1: an Agent is working. Come back when they finish, or add `--all` once interrupting them is explicitly accepted.
+- `N agents are still working. Wait for them, or stop all agents.`: an Agent is working.
+- `N background tasks are still running. Wait for them, or stop all agents.`: the Runtime runs a background task in some conversation. When both are true the two are joined with `and`.
+- `The Runtime did not say whether background tasks are still running. Nothing was stopped.`: the Runtime is up and did not answer.
+
+All three exit with code 1 and stop nothing. Come back when the work finishes, or add `--all` once interrupting it is explicitly accepted.
 
 Leaving the `rind agents` page and opening it again is **not** a restart: the page has loaded its own new code, and the three background processes are still the old ones.
 

@@ -537,6 +537,27 @@ export async function stopSharedRuntime(options: SharedRuntimeOptions = {}): Pro
   return stopped;
 }
 
+// What the shared Runtime is running in the background, for a caller that must not end any of
+// it. A Runtime that is up is asked (rind/tasks/running) through `connection`, or through a
+// connection of its own; one that is up and does not answer leaves the question open, and
+// `unknown` says so, so that nothing is stopped on a guess. With no Runtime up there is nothing.
+export async function runningBackgroundTasks(
+  options: SharedRuntimeOptions & { connection?: SharedRuntimeConnection } = {},
+): Promise<{ count: number; unknown: boolean }> {
+  const { connection: given, ...rest } = options;
+  const paths = sharedRuntimePaths(rest.rindHome || rest.home);
+  const connection = given ?? (await connectSharedRuntime({ ...rest, start: false }).catch(() => null));
+  if (!connection) return { count: 0, unknown: await probeEndpoint(paths.endpoint) };
+  try {
+    const running = await within(connection.request("rind/tasks/running").catch(() => null), 10000);
+    return Array.isArray(running?.tasks)
+      ? { count: running.tasks.length, unknown: false }
+      : { count: 0, unknown: true };
+  } finally {
+    if (!given) connection.close();
+  }
+}
+
 export interface SharedRuntimeClient {
   start: () => Promise<SharedRuntimeConnection>;
   request: (method: string, params?: Record<string, unknown>) => Promise<any>;

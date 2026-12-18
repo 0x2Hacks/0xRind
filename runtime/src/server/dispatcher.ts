@@ -448,6 +448,18 @@ export class RuntimeDispatcher {
         await this.goalRequest(request);
         return;
       }
+      if (method === RuntimeMethod.RIND_TASKS_RUNNING) {
+        // It belongs to no conversation: what the worker runs in the background, everywhere.
+        const params =
+          request.params && typeof request.params === "object" && !Array.isArray(request.params)
+            ? (request.params as Record<string, unknown>)
+            : {};
+        if (Object.keys(params).length > 0) {
+          throw new Error("rind/tasks/running takes no parameters.");
+        }
+        await this.respond(request, { tasks: this.worker.shellTools.runningTasks() });
+        return;
+      }
       if (
         method === RuntimeMethod.RIND_TASK_LIST ||
         method === RuntimeMethod.RIND_TASK_READ ||

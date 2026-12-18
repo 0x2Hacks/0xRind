@@ -66,6 +66,7 @@ export const clientRuntimeMethods = Object.freeze({
   taskWait: "rind/task/wait",
   taskCancel: "rind/task/cancel",
   taskReleaseWait: "rind/task/release_wait",
+  tasksRunning: "rind/tasks/running",
   goalGet: "rind/goal/get",
   goalSet: "rind/goal/set",
   goalStatus: "rind/goal/status",
@@ -134,6 +135,8 @@ export const localOnlyRuntimeMethods: ReadonlySet<string> = new Set([
   runtimeMethods.authLogin,
   runtimeMethods.authLogout,
   runtimeMethods.sessionOpen,
+  // It names what runs in every conversation, and only a local stop has a use for it.
+  runtimeMethods.tasksRunning,
 ]);
 
 export const turnScopedMethods: ReadonlySet<string> = new Set([

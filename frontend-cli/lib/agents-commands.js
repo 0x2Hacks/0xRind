@@ -12,7 +12,7 @@ export const agentsHelp = [
   "Usage: rind agents [list | stop | resolve] [--json]",
   "  (none)                            open the Agents page; without a terminal, same as list",
   "  list                              teams, members and tasks; --json gives the full state",
-  "  stop [--all]                      stop background services when idle; --all also stops running agents",
+  "  stop [--all]                      stop background services when idle; --all also stops running agents and background tasks",
   "  stop <run>                        stop one run",
   "  resolve <run> --confirm-stopped   release a run whose process has stopped",
   "Teams and tasks are managed on the Agents page or by the Manager.",
@@ -150,7 +150,7 @@ async function stopBackground(all, launch, json) {
 // stopping must reach it too, under the same rule: running turns need --all.
 async function stopRuntimeAlone(all, launch, json) {
   const { stopManagementService } = await import("../../agent-management/dist/client.js");
-  const { connectSharedRuntime, stopSharedRuntime } = await import("../../runtime/dist/client/shared-runtime.js");
+  const { connectSharedRuntime, runningBackgroundTasks, stopSharedRuntime } = await import("../../runtime/dist/client/shared-runtime.js");
   const stoppedService = all ? await stopManagementService({ home: launch?.home }).catch(() => false) : false;
   const host = await connectSharedRuntime({ rindHome: launch?.home, start: false }).catch(() => null);
   if (!host) {
@@ -168,9 +168,17 @@ async function stopRuntimeAlone(all, launch, json) {
       return;
     }
     const working = info?.busy || 0;
-    if (working && !all) {
+    // Background tasks are work too, the manual ones no conversation is waiting on included:
+    // stopping the Runtime ends them.
+    const background = all ? { count: 0, unknown: false } : await runningBackgroundTasks({ rindHome: launch?.home, connection: host });
+    if ((working || background.count || background.unknown) && !all) {
       process.exitCode = 1;
-      console.log(json ? JSON.stringify({ stopped: false, working }) : working + (working === 1 ? " conversation is" : " conversations are") + " still working.\nRun `rind agents stop --all` to stop them too.");
+      const reasons = [];
+      if (working) reasons.push(working + (working === 1 ? " conversation is" : " conversations are") + " still working");
+      if (background.unknown) reasons.push("the Runtime did not say whether background tasks are still running");
+      else if (background.count) reasons.push(background.count + (background.count === 1 ? " background task is" : " background tasks are") + " still running");
+      const sentence = reasons.join(" and ");
+      console.log(json ? JSON.stringify({ stopped: false, working, background_tasks: background.unknown ? null : background.count }) : sentence[0].toUpperCase() + sentence.slice(1) + ".\nRun `rind agents stop --all` to stop them too.");
       return;
     }
     await host.request("runtime/shutdown").catch(() => {});

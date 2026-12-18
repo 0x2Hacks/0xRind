@@ -9,6 +9,7 @@ import { startServer } from "../dist/ipc.js";
 import { connectClient } from "../dist/client.js";
 import { managementBuildId } from "../dist/build.js";
 import { openStore } from "../dist/store.js";
+import { heldJob, lastTaskRecord, runtimeWithToolCalls, unansweringRuntime, until } from "../../runtime/test/helpers/background-runtime.mjs";
 
 test("direct host can reconcile after restart while its model cannot revive an expired session", async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-restart-"));
@@ -108,6 +109,93 @@ test("the service reports its build and refuses to stop while an agent is workin
   assert.equal((await client.request("serviceInfo")).conversations, 1);
   await assert.rejects(client.request("serviceShutdown"), { code: "SERVICE_BUSY", message: /1 agent is still working/ });
   assert.equal(shutdowns, 0, "a busy service keeps running");
+});
+
+// A plain conversation in a real shared Runtime starts one held job in the background and ends
+// its turn. No agent of the management service owns the job.
+async function backgroundJobInRuntime(t, home, notify) {
+  const job = await heldJob(home, "HELD_JOB");
+  const { host, sessionId } = await runtimeWithToolCalls(t, home, [
+    { id: "call-job", name: "bash", arguments: { command: job.command, notify, yield_time_ms: 0 } },
+  ], "Start the job.");
+  // The turn is over; the job is still running in the background.
+  const { tasks } = await host.request("rind/task/list", { session_id: sessionId });
+  assert.deepEqual(tasks.map(task => [task.notify, task.status, task.handoff]), [[notify, "running", true]]);
+  return { host, sessionId, job, taskId: tasks[0].task_id };
+}
+
+test("the service refuses to stop while the Runtime runs a background task that none of its agents owns, and stops once the task has ended", { timeout: 120000 }, async t => {
+  for (const notify of ["manual", "on_exit"]) await t.test(notify, async t => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-background-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const { host, sessionId, job } = await backgroundJobInRuntime(t, home, notify);
+    let shutdowns = 0;
+    const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)), onShutdown: () => { shutdowns++; } });
+    t.after(() => server.close());
+    const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
+
+    // The turn is over and this service has no run of its own, so by its own books nothing works.
+    assert.equal((await client.request("serviceInfo")).working, 0);
+    // The job keeps the service up all the same: stopping it stops the Runtime, and that ends the job.
+    await assert.rejects(client.request("serviceShutdown"), error => {
+      assert.equal(error.code, "SERVICE_BUSY");
+      assert.equal(error.message, "1 background task is still running. Wait for them, or stop all agents.");
+      assert.deepEqual(error.details, { working: 0, tasks: 0, conversations: 0, unconfirmed: 0, background_tasks: 1 });
+      return true;
+    });
+    assert.equal(shutdowns, 0, "a service whose Runtime has a task running keeps running");
+    assert.deepEqual((await host.request("rind/task/list", { session_id: sessionId })).tasks.map(task => task.status), ["running"]);
+
+    // The job ends. The same stop now goes through.
+    await writeFile(job.doneFile, "done");
+    await until(async () => (await host.request("rind/task/list", { session_id: sessionId })).tasks.length === 0, "the job to end");
+    const result = await client.request("serviceShutdown");
+    assert.deepEqual([result.stopping, result.working, result.background_tasks], [true, 0, 0]);
+  });
+});
+
+test("stopping with stopAgents ends a background task along with the Runtime, and the task's record says so", { timeout: 60000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-background-all-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { sessionId, taskId } = await backgroundJobInRuntime(t, home, "manual");
+  let stopped;
+  const exited = new Promise(resolve => { stopped = resolve; });
+  const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)), onShutdown: stopped });
+  t.after(() => server.close());
+  const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
+  const result = await client.request("serviceShutdown", { stopAgents: true });
+  assert.deepEqual([result.stopping, result.working], [true, 0]);
+  // "stopping" is sent before anything has stopped; the record is read once all of it has.
+  await exited;
+  // The last word on the task is that a stopping worker cancelled it.
+  const last = await lastTaskRecord(home, sessionId, taskId);
+  assert.deepEqual([last.status, last.reason], ["cancelled", "Worker shutting down"]);
+});
+
+test("the service stops nothing when the Runtime is up and did not say what it is running; stopAgents still stops it", { timeout: 60000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-background-unknown-"));
+  const stopHost = await unansweringRuntime(home);
+  t.after(stopHost);
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let shutdowns = 0;
+  let stopped;
+  const exited = new Promise(resolve => { stopped = resolve; });
+  const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)), onShutdown: () => { shutdowns++; stopped(); } });
+  t.after(() => server.close());
+  const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
+
+  // A stop that must end no task does not guess.
+  await assert.rejects(client.request("serviceShutdown"), error => {
+    assert.equal(error.code, "SERVICE_BUSY");
+    assert.equal(error.message, "The Runtime did not say whether background tasks are still running. Nothing was stopped.");
+    assert.equal(error.details.background_tasks, null);
+    return true;
+  });
+  assert.equal(shutdowns, 0);
+  // The stop that says it accepts ending whatever runs needs no answer.
+  await client.request("serviceShutdown", { stopAgents: true });
+  await exited;
+  assert.equal(shutdowns, 1);
 });
 
 test("stopping with stopAgents ends a busy service, and the next client starts a fresh one", async t => {

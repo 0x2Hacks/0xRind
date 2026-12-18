@@ -13,7 +13,7 @@ import { managementBuildId } from "./build.js";
 import { activeRun } from "./model.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { connectSharedRuntime, stopSharedRuntime } from "../../runtime/dist/client/shared-runtime.js";
+import { connectSharedRuntime, runningBackgroundTasks, stopSharedRuntime } from "../../runtime/dist/client/shared-runtime.js";
 import { listenOwned, EndpointOccupiedError } from "../../runtime/dist/client/endpoint.js";
 import { recordedNonce } from "../../runtime/dist/client/local-files.js";
 import { createLineBuffer } from "../../runtime/dist/client/ndjson.js";
@@ -386,8 +386,24 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
             void close("restart").catch(reportError).finally(() => options.onShutdown?.());
             return;
           }
-          requireValue(message.params.stopAgents === true || load.working === 0, "SERVICE_BUSY", load.working + (load.working === 1 ? " agent is" : " agents are") + " still working. Wait for them, or stop all agents.", load);
-          send({ id, result: { stopping: true, ...load } });
+          // Without stopAgents the Runtime's background tasks are work as well: the stop reaches
+          // the Runtime, and that ends them, whoever's conversation they run in.
+          const background = message.params.stopAgents === true
+            ? { count: 0, unknown: false }
+            : await runningBackgroundTasks({ home: options.home, connection: runtime });
+          requireValue(
+            !background.unknown &&
+              (message.params.stopAgents === true || (load.working === 0 && background.count === 0)),
+            "SERVICE_BUSY",
+            background.unknown
+              ? "The Runtime did not say whether background tasks are still running. Nothing was stopped."
+              : stillWorking(load.working, background.count),
+            { ...load, background_tasks: background.unknown ? null : background.count },
+          );
+          send({
+            id,
+            result: { stopping: true, ...load, ...(message.params.stopAgents === true ? {} : { background_tasks: background.count }) },
+          });
           void stopEverything().catch(reportError).finally(() => options.onShutdown?.());
           return;
         } else if (message.method === "listSessions") {
@@ -479,6 +495,13 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
     const runs = Object.values(store.state.runs).filter(r => r.status === "starting" || r.status === "running");
     const managed = (r: { taskId?: string; delegationId?: string }) => Boolean(r.taskId || r.delegationId);
     return { working: runs.length, tasks: runs.filter(managed).length, conversations: runs.filter(r => !managed(r)).length, unconfirmed: Object.values(store.state.runs).filter(r => r.status === "unknown").length };
+  }
+  // Why a stop without stopAgents was refused, in the words the command shows.
+  function stillWorking(working: number, backgroundTasks: number): string {
+    const reasons: string[] = [];
+    if (working > 0) reasons.push(working + (working === 1 ? " agent is" : " agents are") + " still working");
+    if (backgroundTasks > 0) reasons.push(backgroundTasks + (backgroundTasks === 1 ? " background task is" : " background tasks are") + " still running");
+    return reasons.join(" and ") + ". Wait for them, or stop all agents.";
   }
   // The services stop together; stopping one alone would leave the other
   // serving windows that can no longer be managed. Order matters:

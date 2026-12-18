@@ -523,6 +523,20 @@ export async function startSharedServer(
           });
           return;
         }
+        if (method === "rind/tasks/running") {
+          // It answers for a worker that is not running, so it holds the request to its shape itself.
+          if (Object.keys(params).length > 0) {
+            throw new Error("rind/tasks/running takes no parameters.");
+          }
+          // Asked of the worker and not kept here: a task starts and ends there whatever windows
+          // are open. A worker that is not running has none, and is not started to be asked.
+          const running = initialized ? await client.request(method, params) : { tasks: [] };
+          if (!Array.isArray(running?.tasks)) {
+            throw new Error("The Runtime did not say which tasks are running.");
+          }
+          peer.send({ id, result: { tasks: running.tasks } });
+          return;
+        }
         if (method === "runtime/sessions") {
           peer.send({ id, result: { sessions: live.list() } });
           return;
