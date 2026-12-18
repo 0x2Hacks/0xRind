@@ -345,3 +345,89 @@ export async function startWaitLoopFixtureProvider({ script }) {
     },
   };
 }
+
+// An OpenAI-chat-compatible SSE fixture with no behaviour of its own: for each request it
+// asks `decide(messages)` for the next tool call ({ id, name, arguments }) or null for a
+// plain reply. The conversation is the only input, so sessions stay independent, as in the
+// wait-loop fixture. `replies` records when each answer went out and which call it carried
+// (null for a plain reply): the caller only gets lifecycle events, so these times are the
+// clock for what the model did and when.
+export async function startScriptedFixtureProvider({ decide, reply = "Nothing more to do." }) {
+  const seenRequests = [];
+  const replies = [];
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [{ id: "fixture-fast" }, { id: "fixture-pro" }],
+        }),
+      );
+      return;
+    }
+    let raw = "";
+    req.on("data", chunk => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        body = {};
+      }
+      seenRequests.push(body);
+      let call = null;
+      try {
+        call = decide(Array.isArray(body.messages) ? body.messages : []);
+      } catch (error) {
+        replies.push({ at: Date.now(), callId: null, error: String(error?.message || error) });
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(String(error?.stack || error));
+        return;
+      }
+      replies.push({ at: Date.now(), callId: call ? call.id : null });
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = payload =>
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, ...payload }] })}\n\n`);
+      const finish = reason => {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: {}, finish_reason: reason }],
+            usage: { prompt_tokens: 24, completion_tokens: 8, total_tokens: 32 },
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+      };
+      if (call) {
+        chunk({
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: call.id,
+                type: "function",
+                function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+              },
+            ],
+          },
+          finish_reason: null,
+        });
+        finish("tool_calls");
+      } else {
+        chunk({ delta: { content: reply }, finish_reason: null });
+        finish("stop");
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    seenRequests,
+    replies,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}

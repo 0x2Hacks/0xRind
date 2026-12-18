@@ -118,6 +118,8 @@ A clamped `wait` is an ordinary `wait`: when it times out it counts toward `WAIT
 
 ## 6. Tests
 
+### 6.1 First round: the function
+
 Through the real entrypoint as AGENTS.md invariant 6 requires: the real registry, `ShellTools` and `ProcessSupervisor` used by `runtime/test/tools.test.js`, persisted through `ToolCallProcessor` and the real `JsonlSessionStore`. One new test, "an integer above the wait cap runs with the cap and the result says so", covers:
 
 1. Finishes inline: 120000 does not error; status, exit code, stdout and stderr are the same as for the same command with 60000, plus two fields and the note. The call with 60000 does not have the two fields.
@@ -127,21 +129,60 @@ Through the real entrypoint as AGENTS.md invariant 6 requires: the real registry
 5. Real persistence: the row in `tool_calls.jsonl` has `ok === true`, both fields in `result` and the note in `model_content`; the `tool` row in `messages.jsonl` still has an empty `content` (invariant 1).
 6. In the existing "contracts" test, `300001` and `60001` move from "must error" to "pass validation and reach the task lookup". The rule they used to guard was "above the cap errors", which is exactly the behaviour being changed.
 
-Three things are not tested directly and were confirmed by reading the code:
-
-- "Blocks no longer than 300000" did not wait the full 5 minutes. The value passed to `supervisor.control` is the clamped 300000, and `wait_ms_effective` asserts that value.
-- "A timed-out wait counts toward the budget" is not tested. The clamp happens before `supervisor.control` is called, the budget is counted inside `control` (`record.wait_timeouts`), and what it sees is no different from an ordinary `wait_ms: 300000`. Testing it would take several 5-minute waits in a row.
-- "Notifies as usual" is not tested. The handed-off call used the default `notify`; the test only checks that the task finishes and `wait` returns it, not the notice.
+In the first round three things were not tested directly and were confirmed by reading the code: "blocks no longer than 300000", "a timed-out wait counts toward the budget" and "notifies as usual". The second round tests all three, see 6.2.
 
 Mutation check: with the clamp switched off in the build output, both the existing "contracts" test and the new test turn red; a rebuild restores them.
 
-Of the 5 test files that mention `yield_time_ms`, only `runtime/test/tools.test.js` was changed for this change (items 1 to 6 above). The other 4 are unchanged: `runtime/test/server-protocol.test.js`, `runtime/test/helpers/fixture-provider.mjs`, `frontend-cli/test/bash-task-e2e.test.js`, `frontend-cli/test/shared-runtime.test.js`.
+### 6.2 Second round: the deep tests (2026-12-18, at the user's request)
+
+A new file, `runtime/test/wait-clamp-deep.test.js`, with four tests. The first two run every time. The last two wait out the real caps: they are skipped by default and run with `RIND_DEEP_WAIT=1`, about 12 minutes:
+
+```
+cd runtime && RIND_DEEP_WAIT=1 node --test test/wait-clamp-deep.test.js
+```
+
+**The two that run every time**
+
+- Nine edge cases (real registry, `ShellTools`, `ProcessSupervisor`):
+  1. A failing command: the note comes first, then the two notes a failure already gets, `Command status: failed.` and `Command exited with code 3.`.
+  2. stderr only, with 300000.
+  3. Output long enough to be shortened: the note is added after the shortening, so it is never cut, and it still comes before the two truncation notes.
+  4. Chinese, an emoji, JSON-like text, backslashes: the command's output is unchanged to the byte, and the result only gains two fields at the end.
+  5. The same call sent again (same session, same call id): it is answered from the stored task, with the same `task_id`, and both answers carry the fields; `tasks.jsonl` does not have them.
+  6. A clamped wait is a real wait: while it blocks it can be released (`releaseWait`), it returns `released`, and it carries the fields.
+  7. The wait budget is what it was: a released wait is not a timeout; two 1000 ms timeouts are; after that a wait that asks for 600000 is refused before it blocks, with no payload and no note; `read` keeps working.
+  8. `maxYieldMs` given `0`, `1.5`, `-5` or `"1200"` falls back to 60000.
+  9. The schema keeps `maximum` at 60000 and 300000, and the descriptions say that a larger integer runs with the cap.
+- A whole turn through the real shared Runtime with a fixture model. The model writes `wait_ms: 600000` and `yield_time_ms: 120000` the way the production logs hold, and on the old error it sends the call again with the cap. Result: all three calls succeed, nothing is sent twice, and the model gets 4 requests (3 calls and 1 closing reply). The three texts read off the requests sent to the model are right to the character. The model does not see the `_requested` and `_effective` fields. The 3 rows in `tool_calls.jsonl` are all `ok`, with the fields and the note. The 3 `tool` rows in `messages.jsonl` have an empty `content`.
+
+**What the two deep tests measured.** The budget test ran twice, and both runs are below. The end-to-end test did not get through its first run (the reason is below); its numbers come from the run that did:
+
+- The real 60 s hand-off, with the automatic resume. The model writes `yield_time_ms: 120000` for a command that takes 75 s:
+  - The model got the hand-off **60,096** ms after it asked. That is the 60 s cap, not 120 s, and earlier than the command's own end at 75 s.
+  - What the model was shown: `yield_time_ms 120000 is above the 60000 maximum; used 60000 instead.`, a blank line, then the existing `Command is still running as task …` sentence. The note appears once.
+  - The task ended at 75 s and the model was told **75,046** ms after it asked; the session resumed by itself, 3 model requests in all. The notice holds the task's result (`exit_code` 0, output `deep-late`, `elapsed_ms` 75004) and no note about the clamp.
+  - On record: the row is `ok`, `status: running`, `handoff: true`, with the two fields; the `tool` row has an empty `content`; `tasks.jsonl` does not have the fields.
+- The real 5-minute block, with the budget. Three parts at once, first run:
+  - An `on_exit` task with `wait_ms: 900000`: the first wait timed out after **300,100** ms and the second after **300,099** ms, both with the fields and the note; the third was refused in **0** ms (`WaitBudgetExceeded`, the error text unchanged, no payload).
+  - A `manual` task with `wait_ms: 900000`: timed out after **300,101** ms; three further 1000 ms waits all timed out, and none was refused.
+  - `yield_time_ms: 120000` for a command that takes 65 s: handed off after **60,047** ms, with the fields and the note, and the output came back later.
+
+Second run: the three `on_exit` waits took 300,101, 300,100 and 0 ms; `manual` 300,101 ms; the hand-off 60,106 ms. This run also checked two more things: a fourth wait is refused for as long as the task runs, and once the task has ended `read` says `completed` and a wait returns it.
+
+**Mutation check**: with the clamp switched off in the build output both always-on tests turn red; with the note kept out of the text for the model both turn red as well; a rebuild restores them.
+
+**Two things changed during the deep round**, both mistakes in the tests, with the code under test untouched: `session/prompt` is answered when its whole turn completes by default, so its timeout has to be longer than 60 s; and once the budget is used up, a wait sent while the task is still running is refused at once, so the test has to wait for the task to really end before it checks that a wait returns it.
+
+**One thing still unknown**: what a real model does when it reads the note. A fixture model only follows its script. The rescan after the rollout gets one more item, see section 7.
+
+Of the 5 test files that mention `yield_time_ms`, two were changed for this change: `runtime/test/tools.test.js` (first round) and `runtime/test/helpers/fixture-provider.mjs` (second round: one more fixture model, `startScriptedFixtureProvider`; what was there is untouched). The other 3 are unchanged: `runtime/test/server-protocol.test.js`, `frontend-cli/test/bash-task-e2e.test.js`, `frontend-cli/test/shared-runtime.test.js`.
 
 ## 7. Rollout
 
 - Takes effect at the next production restart. I do not restart.
 - No data migration, no switch. Rolling back is reverting the commit.
 - After the rollout, scan again with the scope of section 2: failures with `must be an integer in` should only be non-integers (expected 0); the number of results carrying the note should be about the share that used to error.
+- One more item in that scan: after a result that carries the note, does the model send the same call again at once. If it does, the note was not understood and its wording has to change.
 
 ## 8. Risks
 

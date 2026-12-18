@@ -118,6 +118,8 @@ Command is still running as task …
 
 ## 6. 测试
 
+### 6.1 第一轮：功能测试
+
 按 AGENTS.md 第 6 条走真实入口：`runtime/test/tools.test.js` 那套真实的 registry、`ShellTools`、`ProcessSupervisor`，落盘走 `ToolCallProcessor` 和真实的 `JsonlSessionStore`。新增一条测试「an integer above the wait cap runs with the cap and the result says so」，覆盖：
 
 1. 当场跑完：写 120000 不报错；状态、退出码、stdout、stderr 和同一条命令写 60000 的那次相同，多两个字段和一句说明。写 60000 的那次没有这两个字段。
@@ -127,21 +129,60 @@ Command is still running as task …
 5. 真实落盘：`tool_calls.jsonl` 里这一行 `ok === true`，`result` 里带两个字段，`model_content` 里有这句说明；`messages.jsonl` 里的 `tool` 行 `content` 仍为空（不变量 1）。
 6. 现有那条「契约」测试里，`300001`、`60001` 从「必须报错」挪到「通过校验、走到查任务那一步」。它们原来守的规矩就是「超上限要报错」，正是这次要改的行为。
 
-三条没有直接测到，是读代码确认的：
-
-- 「阻塞不超过 300000」没有等满 5 分钟。依据是传给 `supervisor.control` 的就是截后的 300000，`wait_ms_effective` 断言的是这个值。
-- 「超时的等待照常计入预算」没有测。截取发生在调用 `supervisor.control` 之前，预算在 `control` 里数（`record.wait_timeouts`），它看到的和一次普通的 `wait_ms: 300000` 没有区别。要测得连等几次 5 分钟。
-- 「照常通知」没有测。转后台那次用的是默认 `notify`，测试只查了任务跑完、`wait` 能拿到结果，没有查通知消息。
+第一轮有三条没有直接测到，只读了代码：「阻塞不超过 300000」「超时的等待照常计入预算」「照常通知」。第二轮把它们都测到了，见 6.2。
 
 变异验证：把编译产物里的截取关掉，新旧两条测试都变红；重新构建后恢复。
 
-提到 `yield_time_ms` 的 5 个测试文件里，只有 `runtime/test/tools.test.js` 为这次改动改过（上面第 1 到 6 条）。其余 4 个没改：`runtime/test/server-protocol.test.js`、`runtime/test/helpers/fixture-provider.mjs`、`frontend-cli/test/bash-task-e2e.test.js`、`frontend-cli/test/shared-runtime.test.js`。
+### 6.2 第二轮：深度测试（2026-12-18，用户要求）
+
+新文件 `runtime/test/wait-clamp-deep.test.js`，四条测试。前两条每次都跑；后两条要等满真实的上限，默认跳过，设 `RIND_DEEP_WAIT=1` 才跑，约 12 分钟：
+
+```
+cd runtime && RIND_DEEP_WAIT=1 node --test test/wait-clamp-deep.test.js
+```
+
+**每次都跑的两条**
+
+- 边界九段（真实 registry、`ShellTools`、`ProcessSupervisor`）：
+  1. 命令失败：说明在最前，其后是原有的 `Command status: failed.` 和 `Command exited with code 3.`。
+  2. 只输出到错误流，写 300000。
+  3. 长输出被截断：说明在截断之后才拼，不会被截掉，仍在两条截断提示之前。
+  4. 中文、表情、JSON 样子的文本、反斜杠：命令输出一个字节不变，返回里只多末尾两个字段。
+  5. 同一调用重发（同会话、同调用 ID）：从存下来的任务应答，同一个 `task_id`，两次都带字段；`tasks.jsonl` 里没有这两个字段。
+  6. 被截的等待是真的等待：挂着时能被打断（`releaseWait`），返回 `released`，带字段。
+  7. 等待预算不变：被打断的不算超时；两次 1000 毫秒的超时算；之后写 600000 的等待在阻塞前就被拒，没有返回数据也没有说明；`read` 照常可用。
+  8. `maxYieldMs` 给 `0`、`1.5`、`-5`、`"1200"` 都回落到 60000。
+  9. 工具定义里 `maximum` 还是 60000 和 300000，说明文字写了「超过按上限执行」。
+- 端到端回合：真实的共享服务加一个假模型。假模型照生产日志里的习惯写 `wait_ms: 600000`、`yield_time_ms: 120000`，遇到旧报错就按上限重发。结果：三次调用都成功，没有重发，模型请求 4 次（3 次调用加 1 次收尾）。从发给模型的请求原文里读到的三段文字逐字正确。模型看不到 `_requested`、`_effective` 字段。`tool_calls.jsonl` 3 行全是 `ok`，字段和说明都在。`messages.jsonl` 的 3 条 `tool` 行 `content` 为空。
+
+**深测两条量到的数**。预算那条跑了两遍，数都记在下面；端到端那条第一遍没跑通（原因见下），数来自跑通的那一遍：
+
+- 真实的 60 秒转后台，加自动续跑。模型写 `yield_time_ms: 120000`，命令跑 75 秒：
+  - 模型在 **60,096** 毫秒后拿到转后台的结果。是上限 60 秒，不是 120 秒，也早于命令自己结束的 75 秒。
+  - 模型看到的原文：`yield_time_ms 120000 is above the 60000 maximum; used 60000 instead.`，空一行，然后是原来那句 `Command is still running as task …`。说明只出现一次。
+  - 任务在 75 秒结束，模型在 **75,046** 毫秒收到跑完通知，会话自己续跑，模型请求一共 3 次。通知里是任务的结果（`exit_code` 0，输出 `deep-late`，`elapsed_ms` 75004），没有截取的说明。
+  - 落盘：这一行 `ok`、`status: running`、`handoff: true`、带两个字段；`tool` 行 `content` 为空；`tasks.jsonl` 里没有这两个字段。
+- 真实的 5 分钟阻塞，加预算。三段同时跑，第一遍：
+  - `on_exit` 任务，`wait_ms: 900000`：第一次 **300,100** 毫秒超时，第二次 **300,099** 毫秒超时，都带字段和说明；第三次 **0** 毫秒被拒（`WaitBudgetExceeded`，报错文字不变，没有返回数据）。
+  - `manual` 任务，`wait_ms: 900000`：**300,101** 毫秒超时，之后连等三次 1000 毫秒都超时，一次也没被拒。
+  - `yield_time_ms: 120000`，命令跑 65 秒：**60,047** 毫秒转后台，带字段和说明，之后拿到输出。
+
+第二遍：`on_exit` 的三次等待 300,101、300,100、0 毫秒；`manual` 300,101 毫秒；转后台 60,106 毫秒。这一遍多验证了两点：任务还在跑时第四次等待同样被拒；任务结束后 `read` 报 `completed`，等待拿到结果。
+
+**变异验证**：故意关掉编译产物里的截取，两条常规测试都红；故意不让说明进给模型的文本，两条也都红；重建后恢复。
+
+**深测中改过的两处**，都是测试自己写错，被测代码没动：`session/prompt` 默认等整个回合结束才应答，给它的超时要比 60 秒长；预算用完之后，任务还在跑时发的等待会被立刻拒，测试要等任务真的结束再验证「等待能拿到结果」。
+
+**仍然不知道的一条**：真模型读到这句说明会怎么做。假模型只会照剧本走。上线后复扫时加看一项，见第 7 节。
+
+提到 `yield_time_ms` 的 5 个测试文件里，为这次改动改过的有两个：`runtime/test/tools.test.js`（第一轮）和 `runtime/test/helpers/fixture-provider.mjs`（第二轮加了一个假模型 `startScriptedFixtureProvider`，原有内容没动）。其余 3 个没改：`runtime/test/server-protocol.test.js`、`frontend-cli/test/bash-task-e2e.test.js`、`frontend-cli/test/shared-runtime.test.js`。
 
 ## 7. 上线
 
 - 生效要等下次重启生产。我不重启。
 - 不迁移数据，没有开关。回退就是回退提交。
 - 上线后按第 2 节的口径再扫一次：`must be an integer in` 的失败应只剩非整数的（预期 0）；带这句说明的返回数，应约等于原来会报错的那部分。
+- 复扫时加看一项：带这句说明的返回之后，模型有没有马上原样重发同一个调用。有的话说明这句没被看懂，要改文字。
 
 ## 8. 风险
 
