@@ -310,6 +310,9 @@ const PRE_HANDOFF_BUFFER_LIMIT = 512 * 1024;
 // task exits, so blocking again only costs a round trip. notify=manual tasks never resume
 // the session, so they are exempt and keep their waits.
 const MAX_TASK_WAIT_MS = 300000;
+// Upper bound for bash yield_time_ms. Only the ShellTools constructor can lower it (tests); there
+// is no environment variable.
+const MAX_YIELD_MS = 60000;
 const WAIT_TIMEOUT_BUDGET = 2;
 const WAIT_BUDGET_EXCEEDED_MESSAGE =
   "Task is still running (notify=on_exit). Do not keep polling wait; end your turn now and Rind will automatically resume this session when the task exits.";
@@ -1603,6 +1606,42 @@ export function integer(value: unknown, name: string, minimum: number, maximum?:
   return value;
 }
 
+// The model sometimes asks for a longer wait than the cap allows (yield_time_ms: 208 times in
+// 8.5 days, every one an integer above the cap). An integer above the cap now runs with the cap and
+// the result says so. Any other value is returned untouched and still fails integer() with the
+// unchanged error text.
+export function clampToCap(
+  value: unknown,
+  cap: number,
+): { value: unknown; requested: number | null } {
+  if (typeof value === "number" && Number.isInteger(value) && value > cap) {
+    return { value: cap, requested: value };
+  }
+  return { value, requested: null };
+}
+
+// Records a clamp in a successful tool result: `data` gains `<name>_requested` and
+// `<name>_effective`. Results without a clamp, and every error, are returned as they are.
+function tagClampedWait(
+  result: ToolExecutionResult,
+  requested: number | null,
+  effective: number,
+  name: string,
+): ToolExecutionResult {
+  if (requested === null || result.status !== "ok") return result;
+  try {
+    const payload = JSON.parse(result.result_str) as { ok?: unknown; data?: unknown } | null;
+    if (!payload || typeof payload !== "object" || payload.ok !== true) return result;
+    if (!payload.data || typeof payload.data !== "object" || Array.isArray(payload.data)) return result;
+    const data = payload.data as Record<string, unknown>;
+    data[`${name}_requested`] = requested;
+    data[`${name}_effective`] = effective;
+    return { ...result, result_str: JSON.stringify(payload) };
+  } catch {
+    return result;
+  }
+}
+
 function unwrap(result: ToolExecutionResult, tool: string): string {
   return result.status === "ok"
     ? result.result_str
@@ -1613,9 +1652,15 @@ export class ShellTools {
   readonly pool: ShellSessionPool;
   readonly supervisor: ProcessSupervisor;
   readonly outputStore: ToolOutputStore;
+  private readonly maxYieldMs: number;
 
-  constructor(outputStore?: ToolOutputStore | null, options?: { longWaitMs?: number }) {
+  constructor(outputStore?: ToolOutputStore | null, options?: { longWaitMs?: number; maxYieldMs?: number }) {
     const resolvedOutputStore = outputStore ?? new ToolOutputStore();
+    const maxYieldMs = options?.maxYieldMs;
+    this.maxYieldMs =
+      typeof maxYieldMs === "number" && Number.isInteger(maxYieldMs) && maxYieldMs > 0
+        ? maxYieldMs
+        : MAX_YIELD_MS;
     this.pool = new ShellSessionPool();
     this.supervisor = new ProcessSupervisor({
       journal: new TaskJournal(resolvedOutputStore.sessionRoot),
@@ -1656,12 +1701,17 @@ export class ShellTools {
     },
   ): Promise<string> {
     const sessionId = options?._session_id ?? "default";
+    let yieldRequested: number | null = null;
     let state: ShellState;
     try {
       if (typeof command !== "string" || !command.trim()) {
         throw new Error("command must be a nonempty string.");
       }
-      integer(yieldTimeMs, "yield_time_ms", 0, 60000);
+      // An integer above the cap runs with the cap; see clampToCap.
+      const yieldClamp = clampToCap(yieldTimeMs, this.maxYieldMs);
+      integer(yieldClamp.value, "yield_time_ms", 0, this.maxYieldMs);
+      yieldTimeMs = yieldClamp.value as number;
+      yieldRequested = yieldClamp.requested;
       if (timeoutMs !== null && timeoutMs !== undefined) {
         integer(timeoutMs, "timeout_ms", 1);
       }
@@ -1707,7 +1757,10 @@ export class ShellTools {
         requestId: options?._request_id ?? null,
       },
     );
-    return unwrap(result, "bash");
+    return unwrap(
+      tagClampedWait(result, yieldRequested, yieldTimeMs, "yield_time_ms"),
+      "bash",
+    );
   }
 
   async taskControl(
@@ -1749,17 +1802,25 @@ export class ShellTools {
           throw new Error("cancel does not accept cursor.");
         }
       }
-      if (waitMs !== null) {
-        integer(waitMs, "wait_ms", 1000, MAX_TASK_WAIT_MS);
+      // An integer above the cap runs with the cap; see clampToCap.
+      const waitClamp: { value: unknown; requested: number | null } =
+        waitMs === null
+          ? { value: waitMs, requested: null }
+          : clampToCap(waitMs, MAX_TASK_WAIT_MS);
+      if (waitClamp.value !== null) {
+        integer(waitClamp.value, "wait_ms", 1000, MAX_TASK_WAIT_MS);
       }
       const result = await this.supervisor.control(action, sessionId, taskId, {
-        waitMs: waitMs ?? 30000,
+        waitMs: (waitClamp.value as number | null) ?? 30000,
         maxOutputChars,
         cancellationToken: options?._cancellation_token ?? null,
         pageToken,
         cursor,
       });
-      return unwrap(result, "task_control");
+      return unwrap(
+        tagClampedWait(result, waitClamp.requested, MAX_TASK_WAIT_MS, "wait_ms"),
+        "task_control",
+      );
     } catch (exc) {
       return toolError("task_control", (exc as Error).message, "InvalidArguments");
     }
@@ -1850,7 +1911,7 @@ export function buildShellToolSpecs(
         properties: {
           command: { type: "string" },
           cwd: { type: "string" },
-          yield_time_ms: { type: "integer", default: 10000, minimum: 0, maximum: 60000, description: "Wait before returning control (0..60000 ms); this does not stop the command. Use timeout_ms for a runtime deadline." },
+          yield_time_ms: { type: "integer", default: 10000, minimum: 0, maximum: 60000, description: "Wait before returning control (0..60000 ms; a larger integer runs as 60000 and the result says so); this does not stop the command. Use timeout_ms for a runtime deadline." },
           timeout_ms: { type: ["integer", "null"], default: null, minimum: 1 },
           notify: { type: "string", default: "on_exit", enum: ["on_exit", "manual"] },
         },
@@ -1893,7 +1954,7 @@ export function buildShellToolSpecs(
             type: "integer",
             minimum: 1000,
             maximum: MAX_TASK_WAIT_MS,
-            description: `wait only; defaults to 30000 (1000..${MAX_TASK_WAIT_MS}). For a notify=on_exit task, after ${WAIT_TIMEOUT_BUDGET} timed-out waits further waits are refused: end the turn instead; the session resumes automatically when the task exits.`,
+            description: `wait only; defaults to 30000 (1000..${MAX_TASK_WAIT_MS}; a larger integer runs as ${MAX_TASK_WAIT_MS} and the result says so). For a notify=on_exit task, after ${WAIT_TIMEOUT_BUDGET} timed-out waits further waits are refused: end the turn instead; the session resumes automatically when the task exits.`,
           },
           max_output_chars: { type: "integer", default: 20000, minimum: 1, maximum: 50000 },
           page_token: {

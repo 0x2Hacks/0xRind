@@ -2,7 +2,7 @@
 
 English | [简体中文](managed-tasks.md)
 
-一个命令可以仍在运行，而调用它的工具已经返回。在 `yield_time_ms` 内同步结束的短命令直接在内存中返回，不写入 `tasks.jsonl` 也不创建 `TaskOutput` 文件；只有超过前台等待窗口或被显式释放到后台的进程，才会升格为带 `task_id` 与 `handoff=true` 的持久化任务，并由 `notify` 决定结束后怎样继续。
+一个命令可以仍在运行，而调用它的工具已经返回。在 `yield_time_ms`（上限 60000；写了更大的整数按上限执行，返回里注明）内同步结束的短命令直接在内存中返回，不写入 `tasks.jsonl` 也不创建 `TaskOutput` 文件；只有超过前台等待窗口或被显式释放到后台的进程，才会升格为带 `task_id` 与 `handoff=true` 的持久化任务，并由 `notify` 决定结束后怎样继续。
 
 ~~~mermaid
 stateDiagram-v2

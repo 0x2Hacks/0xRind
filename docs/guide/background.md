@@ -6,7 +6,7 @@ Goal: work that cannot finish in one go — test suites, builds, migrations — 
 
 ## It moves to the background on its own
 
-Console tools (`bash`) only wait **10 seconds** by default (`yield_time_ms`, which you can ask the model to adjust in natural language, with an upper limit of 60 seconds). If that window expires, the command is not killed: it moves to the background and keeps running, and the result returned to the model carries a `task_id` and a status. The turn ends there, and the input box is immediately usable again.
+Console tools (`bash`) only wait **10 seconds** by default (`yield_time_ms`, which you can ask the model to adjust in natural language, with an upper limit of 60 seconds). An integer above the limit runs with the limit, and the result says so. If that window expires, the command is not killed: it moves to the background and keeps running, and the result returned to the model carries a `task_id` and a status. The turn ends there, and the input box is immediately usable again.
 
 `notify` decides how completion is announced:
 

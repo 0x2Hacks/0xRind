@@ -318,6 +318,19 @@ export class ToolResultNormalizer {
       ? (payload.meta as Record<string, unknown>)
       : {};
     const notes: string[] = [];
+    // A wait the model asked for above the cap ran with the cap (see clampToCap). It goes first:
+    // without it the model believes the longer wait happened. It says "used", not "waited": the
+    // command may have finished before the cap was reached.
+    const requestedYield = data.yield_time_ms_requested;
+    const effectiveYield = data.yield_time_ms_effective;
+    if (typeof requestedYield === "number" && typeof effectiveYield === "number") {
+      notes.push(`yield_time_ms ${requestedYield} is above the ${effectiveYield} maximum; used ${effectiveYield} instead.`);
+    }
+    const requestedWait = data.wait_ms_requested;
+    const effectiveWait = data.wait_ms_effective;
+    if (typeof requestedWait === "number" && typeof effectiveWait === "number") {
+      notes.push(`wait_ms ${requestedWait} is above the ${effectiveWait} maximum; used ${effectiveWait} instead.`);
+    }
     const status = data.status;
     if (status === "timed_out" || status === "cancelled" || status === "lost" || status === "failed") {
       notes.push(`Command status: ${status}.${data.reason ? ` ${String(data.reason)}` : ""}`);

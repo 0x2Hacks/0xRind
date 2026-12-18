@@ -2,7 +2,7 @@
 
 English | [简体中文](shell-tools.md)
 
-bash 的 yield_time_ms 是“等多久再把控制权还给模型”，timeout_ms 才是进程的运行期限。到达前者不会自动杀掉命令。
+bash 的 yield_time_ms 是“等多久再把控制权还给模型”，timeout_ms 才是进程的运行期限。到达前者不会自动杀掉命令。`yield_time_ms`（上限 60000）和 `task_control` 的 `wait_ms`（上限 300000）遇到超过上限的整数时按上限执行，结果里多出 `<参数名>_requested` 和 `<参数名>_effective` 两个字段，给模型的文本里也注明一句；小数、负数、字符串照旧报错。
 
 ~~~mermaid
 flowchart TD

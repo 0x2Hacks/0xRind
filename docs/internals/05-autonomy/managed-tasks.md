@@ -2,7 +2,7 @@
 
 English | [简体中文](managed-tasks.zh-CN.md)
 
-A command can still be running after the tool call that started it has already returned. Short foreground commands that finish within `yield_time_ms` return inline in memory without creating `tasks.jsonl` or `TaskOutput` files; only processes that outlive their foreground wait window (or are explicitly released to the background) are promoted into persistent tasks with `task_id` and `handoff=true`, while `notify` decides how to continue once they end.
+A command can still be running after the tool call that started it has already returned. Short foreground commands that finish within `yield_time_ms` (cap 60000; a larger integer runs with the cap and the result says so) return inline in memory without creating `tasks.jsonl` or `TaskOutput` files; only processes that outlive their foreground wait window (or are explicitly released to the background) are promoted into persistent tasks with `task_id` and `handoff=true`, while `notify` decides how to continue once they end.
 
 ~~~mermaid
 stateDiagram-v2

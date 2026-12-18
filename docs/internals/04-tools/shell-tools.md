@@ -2,7 +2,7 @@
 
 English | [简体中文](shell-tools.zh-CN.md)
 
-For bash, yield_time_ms is "how long to wait before returning control to the model"; timeout_ms is the process's runtime deadline. Reaching the former does not automatically kill the command.
+For bash, yield_time_ms is "how long to wait before returning control to the model"; timeout_ms is the process's runtime deadline. Reaching the former does not automatically kill the command. An integer above the cap (`yield_time_ms` caps at 60000, `wait_ms` on `task_control` at 300000) runs with the cap: the result gains two fields, `<name>_requested` and `<name>_effective`, and the text for the model says so. Decimals, negatives and strings still fail the range check.
 
 ~~~mermaid
 flowchart TD
