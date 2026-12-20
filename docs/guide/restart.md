@@ -9,7 +9,7 @@ There are new commits and the background services should run them, with as littl
 ## Three things to know first
 
 1. **Three processes stay in the background; the page is only a window onto them.** The management service (`agent-management/dist/server.js`) starts the shared Runtime host (`runtime/dist/client/shared-server.js`), which starts the worker (`runtime/dist/cli.js app-server --stdio`). They keep running when the `rind agents` page is left ([Back, leave and stop](../agents-management.md#back-leave-and-stop)).
-2. **Sync and build can be done at any time; they do not touch running processes.** Code a process has loaded does not change. From then on the old processes are a version behind the build on disk, and the page shows "update waiting".
+2. **Sync and build can be done at any time; they do not touch running processes.** Code a process has loaded does not change. From then on the old processes are a version behind the build on disk, and the page shows "update waiting". A `rind` command run from the new code in between does not end a background task: every new connection compares fingerprints, asks the shared Runtime what it runs, and keeps it while a background task runs; it keeps it as well when the Runtime cannot answer, which is the case for every host from before 2026-12-21, and the page says so on the Shared Runtime row. The old Runtime then goes only by the stop in step 4, or by its own idle exit. (A client from before that build replaced an idle old host on the spot, tasks included, which is why this guide used to say to run no `rind` command in between.)
 3. **Switching waits by default until nothing is working.** While an Agent is working, the product keeps the old processes ([Updates and background services](../agents-management.md#updates-and-background-services)), and `rind agents stop` refuses as well, as it does while the Runtime runs a background task in any conversation. With `--all` it stops the Agents too: on shutdown the worker terminates every task process it owns, the journal records `cancelled` (`User interrupted` or `Worker shutting down`), and the Agents concerned are then told the task ended and start a new turn.
 
 ## Steps
@@ -28,7 +28,16 @@ let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
 });'
 ~~~
 
-Both kinds count as "something is working": a session whose turn has not ended (`turn=running`), and a session whose turn has ended but that keeps a background task (`turn=idle background=1`). Looking only at whether session files were written recently misses the second kind. The listing has a third blind spot: `background=` holds only what the Runtime counts to call itself busy, a conversation waiting on a task, and not a task that nobody waits on (`notify: "manual"`, a dev server for instance). `rind agents stop` does count those: before it stops anything it asks the Runtime which background tasks are running, and it stops nothing when the Runtime is up and does not answer. When the build being replaced is older than that question (before 2026-12-18), the service that decides is still the old one and counts no background task, so `turn=idle background=0` on every line is then no promise that the stop is safe.
+Both kinds count as "something is working": a session whose turn has not ended (`turn=running`), and a session whose turn has ended but that keeps a background task (`turn=idle background=1`). Looking only at whether session files were written recently misses the second kind. The listing has a third blind spot: `background=` holds only what the Runtime counts to call itself busy, a conversation waiting on a task, and not a task that nobody waits on (`notify: "manual"`, a dev server for instance). `rind agents stop` does count those: before it stops anything it asks the Runtime which background tasks are running, and it stops nothing when the Runtime is up and does not answer. When the build being replaced is older than that question (before 2026-12-18), the service that decides is still the old one and counts no background task, so `turn=idle background=0` on every line is then no promise that the stop is safe. The same held for the automatic replacement of an outdated Runtime (thing 2 above) before the build of 2026-12-21: such a client replaced a host without asking what it runs. From that build on the client asks first and keeps a host that cannot answer.
+
+This listing cannot show a task nobody waits on, and the host to be replaced on the first switch to these builds is older than the question. What the worker runs can be seen whatever the build: every task it owns is a child process of the worker.
+
+~~~sh
+pgrep -f '<production directory>/runtime/dist/cli.js app-server'   # the worker's pid
+ps -o pid,etime,args --ppid <that pid> | cut -c1-150
+~~~
+
+A line that has run for a while and is a server or a watcher (`npm run dev`, `python -m http.server`, a `watch` command) is a task nobody waits on, and it ends at the switch. From the build of 2026-12-18 on, `rind agents stop` in step 4 asks the host instead and names them.
 
 ### 1. Sync
 
@@ -87,6 +96,8 @@ node frontend-cli/bin/rind.js agents stop
 - `N agents are still working. Wait for them, or stop all agents.`: an Agent is working.
 - `N background tasks are still running. Wait for them, or stop all agents.`: the Runtime runs a background task in some conversation. When both are true the two are joined with `and`.
 - `The Runtime did not say whether background tasks are still running. Nothing was stopped.`: the Runtime is up and did not answer.
+
+On the first switch to a build from 2026-12-18 or later, the host still runs the older build and does not know the question, so every stop without `--all` ends with the last line above, whether or not a task runs. Look with step 0, then use `--all`.
 
 All three exit with code 1 and stop nothing. Come back when the work finishes, or add `--all` once interrupting it is explicitly accepted.
 

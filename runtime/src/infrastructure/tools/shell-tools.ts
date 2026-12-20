@@ -1918,7 +1918,7 @@ export function buildShellToolSpecs(
     new ToolSpec({
       name: "bash",
       description:
-        "Run a managed non-interactive shell command. Wait up to yield_time_ms (default 10000); the same process then continues under its task_id. timeout_ms is an optional runtime deadline; null means no deadline. notify=on_exit automatically delivers completion and continues an idle session unless interrupted/paused: do not repeatedly poll. Use notify=manual for servers/watchers, and an explicit port/HTTP check to verify readiness. cwd applies only to this command. Use task_control for output or cancellation. No interactive stdin or independent daemons; Worker shutdown stops owned tasks.",
+        "Run a managed non-interactive shell command. Wait up to yield_time_ms (default 10000); the same process then continues under its task_id. timeout_ms is an optional runtime deadline; null means no deadline. notify=on_exit automatically delivers completion and continues an idle session unless interrupted/paused: do not repeatedly poll. Use notify=manual for servers/watchers, and an explicit port/HTTP check to verify readiness. cwd applies only to this command. Use task_control for output or cancellation. No interactive stdin or independent daemons; Worker shutdown stops owned tasks. The worker ends with the Runtime: when a one-shot command that started the Runtime exits (rind run), and 15 to 30 minutes after the last window disconnects if no turn runs and no conversation waits on a task. A manual task does not keep the Runtime up.",
       normalizeArguments: normalizeBashArguments,
       parameters: {
         type: "object",

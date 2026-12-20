@@ -9,7 +9,7 @@
 ## 先知道三件事
 
 1. **后台有三个常驻进程，页面只是观察口。** 管理服务（`agent-management/dist/server.js`）启动共享 Runtime 宿主（`runtime/dist/client/shared-server.js`），宿主再启动 worker（`runtime/dist/cli.js app-server --stdio`）。退出 `rind agents` 页面，它们继续运行（[返回、离开与停止](../agents-management.zh-CN.md#返回离开与停止)）。
-2. **同步和重建随时可做，不影响正在跑的进程。** 进程已经加载的代码不会变。此后老进程相对磁盘上的新构建是「版本过期」，页面显示 update waiting。
+2. **同步和重建随时可做，不影响正在跑的进程。** 进程已经加载的代码不会变。此后老进程相对磁盘上的新构建是「版本过期」，页面显示 update waiting。这期间用新代码运行 `rind` 命令不会结束后台任务：每个新连接都会比对指纹，先问共享 Runtime 在跑什么，有后台任务就保留；答不上来也保留（早于 2026-12-21 构建的主机都答不上来），页面 Shared Runtime 那一行会说明。旧 Runtime 之后只会在第 4 步被停掉，或者自己空闲退出。（更早构建的客户端会把空闲的旧主机当场换掉、连任务一起，所以本指南以前写着这期间不要运行 `rind` 命令。）
 3. **换进程默认等没有活在跑。** 有 Agent 在干活时，产品保留老进程（[更新与后台服务指纹](../agents-management.zh-CN.md#更新与后台服务指纹)），`rind agents stop` 也会拒绝；运行时里有后台任务在跑时（不管在哪个会话）同样拒绝。带 `--all` 才连 Agent 一起停：worker 关闭时会终止自己名下的全部任务进程，日志里记为 `cancelled`（原因 `User interrupted` 或 `Worker shutting down`），相关的 Agent 随后收到「任务已结束」，开新回合。
 
 ## 步骤
@@ -28,7 +28,16 @@ let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
 });'
 ~~~
 
-两类都算「有活在跑」：回合没结束的会话（`turn=running`），以及回合结束了但留着后台任务的会话（`turn=idle background=1`）。只看会话文件最近有没有写入，会漏掉后一类。这份列表还有第三个盲区：`background=` 数的只是运行时判断自己忙不忙时算的那部分，也就是「有会话在等结果」的任务；没有人等的任务（`notify: "manual"`，比如一个开发服务器）不在里面。`rind agents stop` 会数这些：动手之前先问运行时有哪些后台任务在跑；运行时在运行却答不上来时，它什么都不停。如果要换掉的构建早于这一问（2026-12-18 之前），做决定的还是旧服务，它不数任何后台任务——这种情况下每一行都是 `turn=idle background=0`，也不能保证停下来是安全的。
+两类都算「有活在跑」：回合没结束的会话（`turn=running`），以及回合结束了但留着后台任务的会话（`turn=idle background=1`）。只看会话文件最近有没有写入，会漏掉后一类。这份列表还有第三个盲区：`background=` 数的只是运行时判断自己忙不忙时算的那部分，也就是「有会话在等结果」的任务；没有人等的任务（`notify: "manual"`，比如一个开发服务器）不在里面。`rind agents stop` 会数这些：动手之前先问运行时有哪些后台任务在跑；运行时在运行却答不上来时，它什么都不停。如果要换掉的构建早于这一问（2026-12-18 之前），做决定的还是旧服务，它不数任何后台任务——这种情况下每一行都是 `turn=idle background=0`，也不能保证停下来是安全的。版本不一致时自动替换旧 Runtime（上面第 2 条）在 2026-12-21 的构建之前也是同样的道理：那时的客户端不问就替换旧主机。从那个构建起，客户端会先问，答不上来就保留。
+
+这份列表看不到没有人等的任务，而第一次换到这批构建时要换掉的主机又早于这一问。worker 在跑什么却是不分构建都看得到的：它名下的每个任务都是它的子进程。
+
+~~~sh
+pgrep -f '<production directory>/runtime/dist/cli.js app-server'   # 得到 worker 的 pid
+ps -o pid,etime,args --ppid <这个 pid> | cut -c1-150
+~~~
+
+已经跑了一会儿、又是个服务器或监视进程的行（`npm run dev`、`python -m http.server`、某个 `watch` 命令），就是没有人等的任务，切换时它会结束。从 2026-12-18 的构建起，第 4 步的 `rind agents stop` 会改为问主机，并把它们列出来。
 
 ### 1. 同步
 
@@ -87,6 +96,8 @@ node frontend-cli/bin/rind.js agents stop
 - `N agents are still working. Wait for them, or stop all agents.`：有 Agent 在干活。
 - `N background tasks are still running. Wait for them, or stop all agents.`：运行时里有后台任务在跑（不管在哪个会话）。两种同时有时，用 `and` 连成一句。
 - `The Runtime did not say whether background tasks are still running. Nothing was stopped.`：运行时在运行，但答不上来。
+
+第一次换到 2026-12-18 及之后的构建时，主机跑的还是旧构建、不认识这一问，所以不带 `--all` 的停止都以最后一条收场，不管有没有任务在跑。先用第 0 步看一眼，再加 `--all`。
 
 三种情况退出码都是 1，而且什么都没停。等它们结束再来；或者明确接受打断之后加 `--all`。
 

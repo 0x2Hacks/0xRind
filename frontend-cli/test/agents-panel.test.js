@@ -110,6 +110,21 @@ test("the Shared Runtime panel says why an update waits: the background tasks re
   }
 });
 
+test("the Background entry says what leaving keeps and what ends by itself: agents until they are stopped, the shared Runtime 15 to 30 minutes after the last window closes", () => {
+  const panel = detailFor({ snapshot: emptyAgentsSnapshot() }, { kind: "background" });
+  assert.equal(panel.callout, undefined);
+  assert.deepEqual(panel.text, [
+    "Leaving Rind only closes windows. Agents keep working until you stop them here.",
+    "The shared Runtime stops 15 to 30 minutes after the last window closes once no conversation waits on a task; a task nothing waits on, a server for instance, ends with it.",
+  ]);
+  // Both paragraphs fit an 18-row window whole, last word included.
+  for (const width of [28, 46]) {
+    const lines = plain(renderPanel(panel, width, 18));
+    assert.ok(lines.length <= 18 && lines.every(line => textWidth(line) <= width), "fits " + width);
+    assert.ok(lines.at(-1).trimEnd().endsWith("ends with it."), "whole at " + width + ":\n" + lines.join("\n"));
+  }
+});
+
 test("task detail panel renders structured Delivery, Evidence, Files and Next with ANSI styling in unreviewed, accepted and rework states", () => {
   const s = emptyAgentsSnapshot();
   s.teams.push({ id: "team", name: "Product", leaderAgentId: "lead", createRoot: "/w" });

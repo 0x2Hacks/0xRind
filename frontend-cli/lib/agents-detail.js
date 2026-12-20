@@ -216,7 +216,7 @@ export function detailFor(view, row) {
       text: [row.working ? "" : "Nothing is running. This only stops the background services.", "Teams, members, tasks and history are kept. Leaving Rind never does this."].filter(Boolean),
     };
     case "inbox": return { title: "Inbox", context: "Everything waiting on you", text: ["Answers, the Manager's requests and questions first; then recent deliveries, ● on the ones you have not reviewed."] };
-    case "background": return { title: "Background", context: "What keeps running after you leave", text: ["Leaving Rind only closes windows. Agents, tasks and the shared Runtime keep working until you stop them here."] };
+    case "background": return { title: "Background", context: "What keeps running after you leave", text: ["Leaving Rind only closes windows. Agents keep working until you stop them here.", "The shared Runtime stops 15 to 30 minutes after the last window closes once no conversation waits on a task; a task nothing waits on, a server for instance, ends with it."] };
     case "independent": return { title: "Independent", context: "Conversations outside any team", text: ["Grouped by folder, with what is running or open now."] };
     case "manager": return { title: "Manager", context: "Coordinates every team", text: ["Assembles teams, delegates to leaders and reviews their reports. Members' private conversations stay with them."] };
     case "new-team": return { title: "Create a team", text: ["Name it, then add folders as members. The first member leads; others report to the leader unless you choose a supervisor."] };

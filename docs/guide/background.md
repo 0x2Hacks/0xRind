@@ -15,6 +15,10 @@ Console tools (`bash`) only wait **10 seconds** by default (`yield_time_ms`, whi
 | `on_exit` (default) | When the task ends, the result is delivered back to an idle session and the continuation starts automatically; no need to keep asking |
 | `manual` | For services and watch-like long-lived processes: no automatic continuation, read the output explicitly when you need it |
 
+## How long a background task runs
+
+A task belongs to the worker of the shared Runtime and ends with it. The Runtime keeps running while a Rind window is open or a conversation waits on a task (`on_exit`). Once the last window closes it stops 15 to 30 minutes later if no turn is running and no conversation waits on a task, and a `manual` task ends with it: a dev server started in a conversation does not outlive the Runtime. `rind run` stops the Runtime it started itself when the command exits, so a service started during `rind run` ends with that command. After an update, a Runtime that still runs background tasks is kept until they have ended ([Updates and background services](../agents-management.md#updates-and-background-services)).
+
 ## Watching progress with Ctrl+B
 
 **Ctrl+B** opens the background monitor:

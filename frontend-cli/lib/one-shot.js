@@ -16,6 +16,8 @@ export const oneShotHelp = [
   "Usage: rind run --prompt <text> [--dir <absolute-path>] [--session <id>]",
   "",
   "Runs one prompt without the interactive TTY UI. The final assistant reply is written to stdout.",
+  "Background tasks the prompt starts (notify=manual, a server or a watcher) end when the command",
+  "exits, if the command started the shared Runtime itself.",
   "",
   "Example:",
   '  rind run --prompt "Summarize the changes in src/" --dir "E:\\code\\my-project" --session 20260825_101530_ab12cd34',

@@ -15,6 +15,10 @@ English | [简体中文](background.zh-CN.md)
 | `on_exit`（默认） | 任务结束时把结果投回空闲的会话，自动发起续接，不需要反复问 |
 | `manual` | 服务、 watch 类长驻进程用这个：不自动续接，需要时显式读输出 |
 
+## 后台任务能跑多久
+
+任务属于共享 Runtime 的 worker，worker 停它就停。有 Rind 窗口开着，或有会话在等任务结果（`on_exit`）时，Runtime 一直在；最后一个窗口关闭后，如果没有回合在跑、也没有会话在等任务，它 15 到 30 分钟后退出，`manual` 任务随之结束：在对话里起的开发服务器活不过 Runtime。`rind run` 退出时会停掉它自己拉起的 Runtime，所以 `rind run` 期间起的服务随命令一起结束。更新之后，仍有后台任务在跑的 Runtime 会留到任务结束（见[更新与后台服务指纹](../agents-management.zh-CN.md#更新与后台服务指纹)）。
+
 ## 用 Ctrl+B 看进度
 
 **Ctrl+B** 打开后台监视器：

@@ -737,7 +737,8 @@ async function enterManagement(chat) {
 }
 
 // Leaving closes this window and every window it was opened from. It only
-// detaches: background agents, tasks and the shared Runtime keep running.
+// detaches: background agents keep running, and so does the shared Runtime
+// until nothing has been connected to it for 15 minutes.
 async function leaveRind(working = 0, notice = "") {
   leaveLatch.disarm();
   if (handoffWindow) await writeHandoff({ action: "leave" }, handoffFile);
