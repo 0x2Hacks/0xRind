@@ -203,8 +203,12 @@ export function detailFor(view, row) {
     case "run": return { title: "Unconfirmed run", context: row.context, callout: { text: "! Make sure its process ended, then release the workspace" } };
     case "service": return {
       title: row.title, context: row.note,
-      callout: row.stale ? { text: row.id === "svc:management" ? "! A newer Rind is installed · restart to load it; conversations keep running" : "! A newer Rind is installed · updates when every window has closed" } : undefined,
-      text: [row.id === "svc:management" ? "Keeps teams, tasks and their state, and schedules work. Starts on demand." : "Hosts every conversation and task. Starts when a conversation needs it."],
+      callout: !row.stale ? undefined : { text: row.id === "svc:management" ? "! A newer Rind is installed · restart to load it; conversations keep running"
+        : row.held?.unknown ? "! A newer Rind is installed · the current version stays because this Runtime cannot say what it runs"
+        : row.held ? "! A newer Rind is installed · the current version stays while " + row.held.tasks + (row.held.tasks === 1 ? " background task runs" : " background tasks run")
+        : "! A newer Rind is installed · updates when every window has closed" },
+      text: [row.id === "svc:management" ? "Keeps teams, tasks and their state, and schedules work. Starts on demand."
+        : "Hosts every conversation and task. Starts when a conversation needs it." + (row.held ? row.held.unknown ? " Stopping the background services loads the update." : " Once none runs, the next Rind start loads the update." : "")],
     };
     case "stop-all": return {
       title: row.title.replace("…", ""),

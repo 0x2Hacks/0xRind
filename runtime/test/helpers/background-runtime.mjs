@@ -47,15 +47,16 @@ export async function until(check, what, timeoutMs = 30_000) {
 
 // A real shared Runtime in `home`, and a plain conversation whose model makes `calls` in order,
 // one per request, then ends its turn. The Runtime, the model and the connection are stopped when
-// the test ends. The turn is over when this returns.
-export async function runtimeWithToolCalls(t, home, calls, input = "Run the checks.") {
+// the test ends. The turn is over when this returns. `server` is passed to the Runtime, for a
+// host that should differ from the code the test connects with (runtimePath, say).
+export async function runtimeWithToolCalls(t, home, calls, input = "Run the checks.", server = {}) {
   const workspace = path.join(home, "workspace");
   await mkdir(workspace, { recursive: true });
   const fixture = await startScriptedFixtureProvider({
     decide: messages => calls.find(call => !callsIn(messages).some(c => c.id === call.id)) ?? null,
   });
   await configureFixtureHome(home, fixture.baseUrl);
-  const runtime = await startSharedServer({ rindHome: home });
+  const runtime = await startSharedServer({ rindHome: home, ...server });
   const host = await connectSharedRuntime({ rindHome: home });
   t.after(async () => {
     host.close();

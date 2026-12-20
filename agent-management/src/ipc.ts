@@ -91,6 +91,8 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
   let userToken = "";
   let runtime: Awaited<ReturnType<typeof connectSharedRuntime>> | undefined;
   let runtimeConnecting: Promise<any> | undefined;
+  // The question put to an outdated Runtime about its background tasks, while one is in flight.
+  let askingTasks: Promise<void> | undefined;
   let closing = false;
   const idleTtlMs = resolveIdleTtlMs(options);
   let idleSince = Date.now(), idleTimer: NodeJS.Timeout | undefined, stopTimer: NodeJS.Timeout | undefined;
@@ -362,7 +364,17 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
           requireValue(principal.kind === "user", "FORBIDDEN", "Only the user can inspect the service.");
           // Report the Runtime host only when it is already connected; asking must not start one.
           const host = runtime ? await runtime.request("runtime/info").catch(() => null) : null;
-          result = { buildId: await build, pid: process.pid, startedAt, ...workload(), runtime: host && { ...host, stale: Boolean(runtime?.stale) } };
+          // Why an outdated host is kept comes from its connection (stale). A host kept for its
+          // background tasks is asked again in passing, so the page stops counting a task once it
+          // has ended; the answer is reported from the next request on and never waited for.
+          const held = runtime?.stale;
+          if (host && held?.reason === "tasks" && !askingTasks) {
+            askingTasks = runningBackgroundTasks({ connection: runtime })
+              .then(running => { held.tasks = running.count; held.unknown = running.unknown; })
+              .catch(() => {})
+              .finally(() => { askingTasks = undefined; });
+          }
+          result = { buildId: await build, pid: process.pid, startedAt, ...workload(), runtime: host && { ...host, stale: held || false } };
         } else if (message.method === "serviceShutdown") {
           // Leaving Rind never calls this; it is the explicit "stop background services" action.
           requireValue(principal.kind === "user", "FORBIDDEN", "Only the user can stop the service.");

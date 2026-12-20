@@ -223,6 +223,21 @@ test("background lists every running conversation, services and one stop action"
   assert.equal(idle.find(r => r.id === "svc:runtime").note, "starts when a conversation needs it");
 });
 
+test("the Shared Runtime row carries what holds an outdated Runtime on the old version: the background tasks replacing it would end", () => {
+  const { snapshot } = fixture();
+  const runtime = stale => backgroundRows(snapshot, { runtime: { pid: 8, startedAt: "2026-10-06T09:00:00Z", busy: 0, stale } }, { now: NOW }).find(r => r.id === "svc:runtime");
+  const two = { reason: "tasks", pid: 8, busy: 0, attached: 0, tasks: 2, unknown: false };
+  assert.deepEqual([runtime(two).stale, runtime(two).held], [true, two]);
+  assert.match(runtime(two).note, /pid 8 · up 3h · 0 running · update waiting/);
+  // A Runtime that did not say is held all the same.
+  assert.equal(runtime({ reason: "tasks", tasks: 0, unknown: true }).held.unknown, true);
+  // Tasks that ended since, a window, a turn, or nothing: an update waits, with nothing to name.
+  for (const stale of [{ reason: "tasks", tasks: 0, unknown: false }, { reason: "busy", busy: 1 }, { reason: "idle" }, false]) {
+    const row = runtime(stale);
+    assert.deepEqual([row.stale, row.held], [Boolean(stale), null], JSON.stringify(stale));
+  }
+});
+
 test("the inbox shows recent deliveries instead of repeating the team list", () => {
   const { snapshot } = fixture();
   snapshot.tasks.push({ id: "d1", teamId: "team", assigneeAgentId: "api", brief: "Ship login", status: "done", report: { summary: "Merged and released" } });

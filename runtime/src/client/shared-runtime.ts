@@ -22,11 +22,19 @@ export interface SharedRuntimePaths {
   log: string;
 }
 
+// Why a host that runs an older build than the code on disk is kept. `busy`: a turn is running
+// or a window holds a conversation. `tasks`: what `busy` does not count, the background tasks no
+// conversation waits on (notify: "manual", a server or a watcher), which replacing the host
+// would end; `tasks` is how many, and `unknown` says the host did not say. `idle`: nothing holds
+// it, and the next connection that may start a host replaces it.
 export interface SharedRuntimeStaleInfo {
-  reason: "busy" | "unknown";
+  reason: "busy" | "tasks" | "idle";
   pid?: number;
   busy?: number;
   attached?: number;
+  /** With `tasks`: how many the host said it runs, and `unknown` when it did not say. */
+  tasks?: number;
+  unknown?: boolean;
 }
 
 export interface SharedRuntimeConnection {
@@ -209,27 +217,18 @@ export async function connectSharedRuntime(
   ): Promise<SharedRuntimeConnection | null> => {
     try {
       connection.spawned = false;
-      if (options.start === false || !(options.repoRoot || options.runtimePath)) return connection;
+      if (!(options.repoRoot || options.runtimePath)) return connection;
+      // A connection that may not start a host (start: false) may not replace one either: an
+      // outdated host is only reported, with what holds it, and one that does not answer is
+      // used as it is.
+      const reportOnly = options.start === false;
       const [info, expected] = await Promise.all([
         within(connection.request("runtime/info").catch(() => null), 3000),
         runtimeBuildId(options),
       ]);
       if (info?.buildId === expected) return connection;
-      if (info && !info.busy && !info.attached) {
-        replaced = true;
-        await connection.request("runtime/shutdown").catch(() => {});
-        connection.close();
-        for (let i = 0; i < 50; i++) {
-          try {
-            (await connect()).close();
-          } catch {
-            return null;
-          }
-          await delay(100);
-        }
-        throw new Error("The outdated shared Runtime did not stop. See " + paths.log);
-      }
       if (!info) {
+        if (reportOnly) return connection;
         connection.close();
         if (await waitForFreeEndpoint(paths, 5000)) {
           await endStuckHost(paths);
@@ -244,11 +243,41 @@ export async function connectSharedRuntime(
             " without answering, and it would not stop. End it from the task manager, then try again.",
         );
       }
-      connection.stale = {
-        reason: info ? "busy" : "unknown",
-        ...(info ? { pid: info.pid, busy: info.busy, attached: info.attached } : {}),
-      };
-      return connection;
+      const stale = (reason: SharedRuntimeStaleInfo["reason"]): SharedRuntimeStaleInfo => ({
+        reason,
+        pid: info.pid,
+        busy: info.busy,
+        attached: info.attached,
+      });
+      if (info.busy || info.attached) {
+        connection.stale = stale("busy");
+        return connection;
+      }
+      // `busy` counts a turn in progress and a conversation waiting on a task; it does not count
+      // a task that nobody waits on (notify: "manual", a server or a watcher). Replacing the
+      // host ends those with its worker, so the host is asked first, and kept, saying so, while
+      // it runs any or does not say.
+      const running = await runningBackgroundTasks({ connection });
+      if (running.unknown || running.count > 0) {
+        connection.stale = { ...stale("tasks"), tasks: running.count, unknown: running.unknown };
+        return connection;
+      }
+      if (reportOnly) {
+        connection.stale = stale("idle");
+        return connection;
+      }
+      replaced = true;
+      await connection.request("runtime/shutdown").catch(() => {});
+      connection.close();
+      for (let i = 0; i < 50; i++) {
+        try {
+          (await connect()).close();
+        } catch {
+          return null;
+        }
+        await delay(100);
+      }
+      throw new Error("The outdated shared Runtime did not stop. See " + paths.log);
     } catch (error) {
       connection.close();
       throw error;

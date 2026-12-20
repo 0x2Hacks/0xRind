@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderPanel } from "../lib/agents-panel.js";
-import { detailLines } from "../lib/agents-detail.js";
+import { detailFor, detailLines } from "../lib/agents-detail.js";
 import { emptyAgentsSnapshot } from "../lib/agents-model.js";
 import { stripAnsi, textWidth } from "../lib/text-width.js";
 
@@ -88,6 +88,26 @@ test("every kind of row draws inside the panel at 28 and 46 columns", () => {
   assert.match(sub, /^be-api\nSub-agent \| Backend\/API\nreports to Lead\n\n· Idle/);
   assert.match(sub, /Runs on {2}deepseek \/ deepseek-flash ·\n {9}high\n {9}this folder/);
   assert.doesNotMatch(sub, /high …/);
+});
+
+test("the Shared Runtime panel says why an update waits: the background tasks replacing it would end, a Runtime that cannot say what it runs, or windows and turns", () => {
+  const view = { snapshot: emptyAgentsSnapshot() };
+  const panel = held => detailFor(view, { kind: "service", id: "svc:runtime", title: "Shared Runtime", note: "pid 8 · up 3h · 0 running · update waiting", stale: true, held });
+  const two = panel({ reason: "tasks", pid: 8, busy: 0, attached: 0, tasks: 2, unknown: false });
+  assert.equal(two.callout.text, "! A newer Rind is installed · the current version stays while 2 background tasks run");
+  assert.deepEqual(two.text, ["Hosts every conversation and task. Starts when a conversation needs it. Once none runs, the next Rind start loads the update."]);
+  assert.equal(panel({ reason: "tasks", tasks: 1, unknown: false }).callout.text, "! A newer Rind is installed · the current version stays while 1 background task runs");
+  // A Runtime from before the question is kept all the same, and says so.
+  const unknown = panel({ reason: "tasks", tasks: 0, unknown: true });
+  assert.equal(unknown.callout.text, "! A newer Rind is installed · the current version stays because this Runtime cannot say what it runs");
+  assert.deepEqual(unknown.text, ["Hosts every conversation and task. Starts when a conversation needs it. Stopping the background services loads the update."]);
+  // Nothing to name (a window, a turn, or tasks that ended since): what it said before.
+  const plain = panel(null);
+  assert.deepEqual([plain.callout.text, plain.text], ["! A newer Rind is installed · updates when every window has closed", ["Hosts every conversation and task. Starts when a conversation needs it."]]);
+  for (const part of [two, unknown, plain]) for (const width of [28, 46]) {
+    const lines = renderPanel(part, width, 18);
+    assert.ok(lines.length > 1 && lines.length <= 18 && lines.every(line => textWidth(line) <= width), "fits " + width);
+  }
 });
 
 test("task detail panel renders structured Delivery, Evidence, Files and Next with ANSI styling in unreviewed, accepted and rework states", () => {
