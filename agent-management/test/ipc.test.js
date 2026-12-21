@@ -132,7 +132,9 @@ test("the service refuses to stop while the Runtime runs a background task that 
     t.after(() => rm(home, { recursive: true, force: true }));
     const { host, sessionId, job } = await backgroundJobInRuntime(t, home, notify);
     let shutdowns = 0;
-    const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)), onShutdown: () => { shutdowns++; } });
+    let stopped;
+    const exited = new Promise(resolve => { stopped = resolve; });
+    const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)), onShutdown: () => { shutdowns++; stopped(); } });
     t.after(() => server.close());
     // Hooks run in the order registered, and the Runtime's worker writes its last task records
     // as it stops: `home` is removed again after everything that writes under it has closed.
@@ -156,6 +158,10 @@ test("the service refuses to stop while the Runtime runs a background task that 
     await until(async () => (await host.request("rind/task/list", { session_id: sessionId })).tasks.length === 0, "the job to end");
     const result = await client.request("serviceShutdown");
     assert.deepEqual([result.stopping, result.working, result.background_tasks], [true, 0, 0]);
+    // "stopping" is sent before anything has stopped, and the service writes its last records
+    // under `home` as it stops, while the first hook is already removing it: it is waited for.
+    await exited;
+    assert.equal(shutdowns, 1, "the service stopped once the Runtime's task had ended");
   });
 });
 
