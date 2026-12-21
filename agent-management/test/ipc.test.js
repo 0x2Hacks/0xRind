@@ -211,42 +211,58 @@ test("the service stops nothing when the Runtime is up and did not say what it i
   assert.equal(shutdowns, 1);
 });
 
-test("a service attached to an outdated Runtime that runs a background task reports what holds the update, and stops counting the task once it has ended", { timeout: 120000 }, async t => {
+test("a service attached to an outdated Runtime reports what holds the update as it changes, a window, then the background task, then a window again, then nothing, and replaces nothing", { timeout: 120000 }, async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-outdated-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
   // The Runtime fingerprinted a runtimePath of its own, so it is an older build than `repoRoot`.
-  const { runtime, host, job } = await backgroundJobInRuntime(t, home, "manual", { runtimePath: path.join(repoRoot, "runtime", "dist", "cli.js") });
+  const { runtime, host, job, sessionId } = await backgroundJobInRuntime(t, home, "manual", { runtimePath: path.join(repoRoot, "runtime", "dist", "cli.js") });
   // And again after the Runtime's own hooks, which run first: its worker writes its last records
   // as it stops.
   t.after(() => rm(home, { recursive: true, force: true }));
   const pid = (await host.request("runtime/info")).pid;
-  // The conversation's window closes: the job is all that holds the host.
-  host.close();
   const probe = await connectSharedRuntime({ rindHome: home, start: false });
   t.after(() => probe.close());
-  await until(async () => (await probe.request("runtime/info")).attached === 0, "the window to detach");
   const server = await startServer({ home, repoRoot });
   t.after(() => server.close());
   const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
   // Watching the page is what attaches the service to a host that windows started on their own.
   await client.request("subscribe");
-
   // The service may not start a host, so it may not replace this one either. It reports what
-  // holds the update, and the page reads it from serviceInfo.
-  const attached = await until(async () => (await client.request("serviceInfo")).runtime || null, "the service to attach to the outdated Runtime");
-  assert.deepEqual([attached.pid, attached.stale], [pid, { reason: "tasks", pid, busy: 0, attached: 0, tasks: 1, unknown: false }]);
-  assert.equal((await probe.request("runtime/info")).pid, pid, "the same host is kept");
-  assert.doesNotMatch(await readFile(runtime.paths.log, "utf8"), /host stopped/, "nothing was stopped");
-
-  // The job ends. The service asks the host again in passing, and the count follows.
-  await writeFile(job.doneFile, "done");
-  const ended = await until(async () => {
+  // holds the update, and the page reads it from serviceInfo. A host that nothing holds is asked
+  // in passing, so what it runs shows from the request after the one that asked.
+  const reported = reason => until(async () => {
     const { runtime: reported } = await client.request("serviceInfo");
-    return reported?.stale?.tasks === 0 ? reported : null;
-  }, "the service to stop counting the job");
-  assert.deepEqual([ended.pid, ended.stale], [pid, { reason: "tasks", pid, busy: 0, attached: 0, tasks: 0, unknown: false }]);
-  assert.equal((await probe.request("runtime/info")).pid, pid, "still the same host: the service replaced nothing");
+    return reported?.stale?.reason === reason ? reported : null;
+  }, "the service to report the host as " + reason);
+  const detached = () => until(async () => (await probe.request("runtime/info")).attached === 0, "the window to detach");
+
+  // The service comes up while the conversation's window is still open: the window holds the host.
+  const window = await reported("busy");
+  assert.deepEqual([window.pid, window.stale], [pid, { reason: "busy", pid, busy: 0, attached: 1 }]);
+
+  // The window closes; the job is all that holds the host, and the reason says so.
+  host.close();
+  await detached();
+  const task = await reported("tasks");
+  assert.deepEqual(task.stale, { reason: "tasks", pid, busy: 0, attached: 0, tasks: 1, unknown: false });
+
+  // Another window opens on the conversation: it holds the host again, whatever held it before.
+  const again = await connectSharedRuntime({ rindHome: home });
+  t.after(() => again.close());
+  await again.request("session/subscribe", { session_id: sessionId });
+  assert.deepEqual((await reported("busy")).stale, { reason: "busy", pid, busy: 0, attached: 1 });
+
+  // It closes: the job is back, and still running.
+  again.close();
+  await detached();
+  assert.deepEqual((await reported("tasks")).stale, { reason: "tasks", pid, busy: 0, attached: 0, tasks: 1, unknown: false });
+
+  // The job ends: nothing holds the host any more, and the update waits for the next Rind start.
+  await writeFile(job.doneFile, "done");
+  assert.deepEqual((await reported("idle")).stale, { reason: "idle", pid, busy: 0, attached: 0 });
+  assert.equal((await probe.request("runtime/info")).pid, pid, "the same host throughout: the service replaced nothing");
+  assert.doesNotMatch(await readFile(runtime.paths.log, "utf8"), /host stopped/, "nothing was stopped");
 });
 
 test("stopping with stopAgents ends a busy service, and the next client starts a fresh one", async t => {

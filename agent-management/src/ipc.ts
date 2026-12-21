@@ -92,6 +92,7 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
   let runtime: Awaited<ReturnType<typeof connectSharedRuntime>> | undefined;
   let runtimeConnecting: Promise<any> | undefined;
   // The question put to an outdated Runtime about its background tasks, while one is in flight.
+  // It is sent from serviceInfo, which never waits for it: the answer shows from the next call on.
   let askingTasks: Promise<void> | undefined;
   let closing = false;
   const idleTtlMs = resolveIdleTtlMs(options);
@@ -364,15 +365,26 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
           requireValue(principal.kind === "user", "FORBIDDEN", "Only the user can inspect the service.");
           // Report the Runtime host only when it is already connected; asking must not start one.
           const host = runtime ? await runtime.request("runtime/info").catch(() => null) : null;
-          // Why an outdated host is kept comes from its connection (stale). A host kept for its
-          // background tasks is asked again in passing, so the page stops counting a task once it
-          // has ended; the answer is reported from the next request on and never waited for.
-          const held = runtime?.stale;
-          if (host && held?.reason === "tasks" && !askingTasks) {
-            askingTasks = runningBackgroundTasks({ connection: runtime })
-              .then(running => { held.tasks = running.count; held.unknown = running.unknown; })
-              .catch(() => {})
-              .finally(() => { askingTasks = undefined; });
+          // Why an outdated host is kept was decided once, when the service attached. Windows
+          // close and tasks start and end afterwards, so the reason follows the host as it is now:
+          // busy while a turn runs or a window holds a conversation; otherwise the host is asked
+          // what it runs, in passing and never waited for, and is held for its tasks while it runs
+          // any or does not say, and idle once none does. The answer shows from the next request on.
+          const connection = runtime;
+          let held = connection?.stale;
+          if (host && connection && held) {
+            if (host.busy > 0 || host.attached > 0) {
+              if (held.reason !== "busy") connection.stale = held = { reason: "busy", pid: host.pid, busy: host.busy, attached: host.attached };
+            } else if (!askingTasks) {
+              askingTasks = runningBackgroundTasks({ connection })
+                .then(running => {
+                  connection.stale = running.unknown || running.count > 0
+                    ? { reason: "tasks", pid: host.pid, busy: 0, attached: 0, tasks: running.count, unknown: running.unknown }
+                    : { reason: "idle", pid: host.pid, busy: 0, attached: 0 };
+                })
+                .catch(() => {})
+                .finally(() => { askingTasks = undefined; });
+            }
           }
           result = { buildId: await build, pid: process.pid, startedAt, ...workload(), runtime: host && { ...host, stale: held || false } };
         } else if (message.method === "serviceShutdown") {

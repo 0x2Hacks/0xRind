@@ -41,8 +41,8 @@
 
 - `runtime/src/client/shared-runtime.ts` 的 `checked()`：旧主机不忙、没有窗口连着时，先问 `rind/tasks/running`（`e758a538` 加的）。有任务在跑或答不上来（`unknown`）→ 不替换，连接上带 `stale = { reason: "tasks", pid, busy, attached, tasks, unknown }`；都没有 → 照旧替换。回合在跑或窗口连着 → 和以前一样保留，原因 `busy`，不用问。
 - `start: false` 的连接（管理服务附着主机用的就是它，`attachHost(false)`）以前完全跳过版本比对，所以页面的「update waiting」只可能来自带启动许可的连接。现在也比对，但**只报告不替换**：`busy` / `tasks` / `idle`；答不上 `runtime/info` 的主机照用，不接管、不杀。
-- `agent-management/src/ipc.ts` 的 `serviceInfo`：`runtime.stale` 从布尔改为透传上面的对象；原因为 `tasks` 时不阻塞地再问一次任务数（`askingTasks`），从下一次请求起生效，页面能看到任务数归零，`serviceInfo` 仍然立刻应答。
-- 页面（`frontend-cli/lib/agents-model.js`、`agents-detail.js`）：Shared Runtime 行新增 `held`（原因 `tasks`，且 `unknown` 或 `tasks > 0`）；面板分三种说法——「the current version stays while N background task(s) run」「…because this Runtime cannot say what it runs」，以及怎么才更新（任务结束后下次启动 Rind 加载 / 停掉后台服务）。行上的 `note` 不变，避免「0 running」和「N background task running」并排。
+- `agent-management/src/ipc.ts` 的 `serviceInfo`：`runtime.stale` 从布尔改为透传上面的对象。原因原来一定下来就不变：`checked()` 在管理服务附着时定一次，而服务是在第一个新客户端出现时附着的，那时窗口多半还开着，于是页面一直显示 `busy`，直到主机消失都没说出它在跑什么（B 提交之后于 2026-12-21 发现）。现在每次请求都按主机的现状推导：`runtime/info` 报回合在跑或窗口连着 → `busy`；否则不阻塞地问主机在跑什么（`askingTasks`，同时只有一问在途）→ 有任务或答不上来是 `tasks`，都没有是 `idle`。答案从下一次请求起生效，`serviceInfo` 仍然立刻应答。这里什么都不决定：每个新连接各走一遍 `checked()`，停止时也重新问主机，所以原因旧了最多让更新晚一点，不会结束任何任务。
+- 页面（`frontend-cli/lib/agents-model.js`、`agents-detail.js`）：Shared Runtime 行带 `held`（原因 `tasks`，且 `unknown` 或 `tasks > 0`）和 `idle`（原因 `idle`）。面板写更新在等什么——「the current version stays while N background task(s) run」「…because this Runtime cannot say what it runs」「updates at the next Rind start」（没有东西留住主机）或「updates when every window has closed」（窗口或回合）；前两种再写怎么才更新（任务结束后下次启动 Rind 加载 / 停掉后台服务）。行上的 `note` 不变，避免「0 running」和「N background task running」并排。
 
 ### 4.2 A：文案对齐事实
 
@@ -68,9 +68,10 @@
   - 没有任务 → 照旧替换。
   - 脚本主机（`runtime/info` 答过期构建，其余方法答 `METHOD_NOT_FOUND`，即更早构建的主机）→ `{ reason: "tasks", tasks: 0, unknown: true }`，只被问了这两个方法，没被叫停。
   - `start: false` 的连接依次报 `busy`、`tasks`、`idle`，主机始终不被替换；对答不上的主机不接管。
-- `agent-management/test/ipc.test.js`（新 1 条）：真实 `startServer`，客户端 `subscribe`（触发 `watchRuntime` → `executionHost(false)`）→ `serviceInfo().runtime.stale` 为 `{ reason: "tasks", tasks: 1, unknown: false, … }`，主机 pid 不变；任务结束后轮询到 `tasks === 0`。
-- `frontend-cli/test/agents-model.test.js`、`agents-panel.test.js`：`held`、三种面板文案，Background 面板的新文案在 28 和 46 列下完整显示。
-- 变异验证：去掉 `checked()` 里的任务询问 → 运行时 3 条、管理服务 1 条失败；让 `start: false` 的连接也替换 → 运行时 2 条失败；`serviceInfo` 只给布尔、或不再问任务数 → 管理服务测试失败。
+- `agent-management/test/ipc.test.js`（新 1 条，2026-12-21 扩成跟随原因变化的全流程）：真实 `startServer`，客户端 `subscribe`（触发 `watchRuntime` → `executionHost(false)`），发的时候对话的窗口还开着。`serviceInfo().runtime.stale` 依次报：`busy`（`attached: 1`）→ 窗口关闭 → `{ reason: "tasks", tasks: 1, unknown: false }` → 另一个窗口订阅这个对话 → `busy` → 它关闭 → 又是 `tasks` → 任务结束 → `idle`。全程主机 pid 不变，日志里没有 `host stopped`。
+- `frontend-cli/test/agents-model.test.js`、`agents-panel.test.js`：`held`、`idle`、四句面板文案，Background 面板的新文案在 28 和 46 列下完整显示。
+- 变异验证：去掉 `checked()` 里的任务询问 → 运行时 3 条、管理服务 1 条失败；让 `start: false` 的连接也替换 → 运行时 2 条失败；`serviceInfo` 只给布尔、不再问任务数、只在原因已是 `tasks` 时才问、或不再回到 `busy` → 管理服务测试失败；`idle` 文案退回旧句 → 面板测试失败。
+- 深验时发现（2026-12-21）：[上一份需求](REQ-20261218-Agents-Stop-Counts-Background-Tasks.zh-CN.md)的「拒绝停止」测试在 `serviceShutdown` 答完 `stopping` 后就结束，第一个钩子去删目录时管理服务还在往里写最后的记录。这是测试里的竞态，机器有负载时 8 次全现，修复前的构建同样如此；测试现在等 `onShutdown`，并断言确实停了。
 - 三个包全量测试对照基线，失败名单没有变化：运行时 199 条 0 失败（2 条是需要 `RIND_DEEP_WAIT` 的可选项，跳过）；管理服务 133 条，1 条既有失败（`/tmp/.git`）；命令行 828 条，8 条既有的挂起和连带取消（`cli-input-actions.test.js`，自 `e6dcf2ff` 起）。
 
 ## 6. 上线时要知道的

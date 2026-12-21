@@ -227,15 +227,19 @@ test("the Shared Runtime row carries what holds an outdated Runtime on the old v
   const { snapshot } = fixture();
   const runtime = stale => backgroundRows(snapshot, { runtime: { pid: 8, startedAt: "2026-10-06T09:00:00Z", busy: 0, stale } }, { now: NOW }).find(r => r.id === "svc:runtime");
   const two = { reason: "tasks", pid: 8, busy: 0, attached: 0, tasks: 2, unknown: false };
-  assert.deepEqual([runtime(two).stale, runtime(two).held], [true, two]);
+  assert.deepEqual([runtime(two).stale, runtime(two).held, runtime(two).idle], [true, two, false]);
   assert.match(runtime(two).note, /pid 8 · up 3h · 0 running · update waiting/);
   // A Runtime that did not say is held all the same.
   assert.equal(runtime({ reason: "tasks", tasks: 0, unknown: true }).held.unknown, true);
-  // Tasks that ended since, a window, a turn, or nothing: an update waits, with nothing to name.
-  for (const stale of [{ reason: "tasks", tasks: 0, unknown: false }, { reason: "busy", busy: 1 }, { reason: "idle" }, false]) {
+  // Tasks that ended since, a window, or a turn: an update waits, with nothing to name.
+  for (const stale of [{ reason: "tasks", tasks: 0, unknown: false }, { reason: "busy", busy: 1 }]) {
     const row = runtime(stale);
-    assert.deepEqual([row.stale, row.held], [Boolean(stale), null], JSON.stringify(stale));
+    assert.deepEqual([row.stale, row.held, row.idle], [true, null, false], JSON.stringify(stale));
   }
+  // Nothing at all: the update waits for the next Rind start, and the row says so.
+  const idle = runtime({ reason: "idle", pid: 8, busy: 0, attached: 0 });
+  assert.deepEqual([idle.stale, idle.held, idle.idle], [true, null, true]);
+  assert.deepEqual([runtime(false).stale, runtime(false).held, runtime(false).idle], [false, null, false]);
 });
 
 test("the inbox shows recent deliveries instead of repeating the team list", () => {

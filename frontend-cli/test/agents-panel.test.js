@@ -90,9 +90,9 @@ test("every kind of row draws inside the panel at 28 and 46 columns", () => {
   assert.doesNotMatch(sub, /high …/);
 });
 
-test("the Shared Runtime panel says why an update waits: the background tasks replacing it would end, a Runtime that cannot say what it runs, or windows and turns", () => {
+test("the Shared Runtime panel says why an update waits: the background tasks replacing it would end, a Runtime that cannot say what it runs, or windows and turns, or nothing but the next start", () => {
   const view = { snapshot: emptyAgentsSnapshot() };
-  const panel = held => detailFor(view, { kind: "service", id: "svc:runtime", title: "Shared Runtime", note: "pid 8 · up 3h · 0 running · update waiting", stale: true, held });
+  const panel = (held, idle = false) => detailFor(view, { kind: "service", id: "svc:runtime", title: "Shared Runtime", note: "pid 8 · up 3h · 0 running · update waiting", stale: true, held, idle });
   const two = panel({ reason: "tasks", pid: 8, busy: 0, attached: 0, tasks: 2, unknown: false });
   assert.equal(two.callout.text, "! A newer Rind is installed · the current version stays while 2 background tasks run");
   assert.deepEqual(two.text, ["Hosts every conversation and task. Starts when a conversation needs it. Once none runs, the next Rind start loads the update."]);
@@ -101,10 +101,13 @@ test("the Shared Runtime panel says why an update waits: the background tasks re
   const unknown = panel({ reason: "tasks", tasks: 0, unknown: true });
   assert.equal(unknown.callout.text, "! A newer Rind is installed · the current version stays because this Runtime cannot say what it runs");
   assert.deepEqual(unknown.text, ["Hosts every conversation and task. Starts when a conversation needs it. Stopping the background services loads the update."]);
-  // Nothing to name (a window, a turn, or tasks that ended since): what it said before.
+  // A window or a turn, with nothing to name: what it said before.
   const plain = panel(null);
   assert.deepEqual([plain.callout.text, plain.text], ["! A newer Rind is installed · updates when every window has closed", ["Hosts every conversation and task. Starts when a conversation needs it."]]);
-  for (const part of [two, unknown, plain]) for (const width of [28, 46]) {
+  // Nothing holds it at all: no window to wait for, only the next Rind start.
+  const idle = panel(null, true);
+  assert.deepEqual([idle.callout.text, idle.text], ["! A newer Rind is installed · updates at the next Rind start", ["Hosts every conversation and task. Starts when a conversation needs it."]]);
+  for (const part of [two, unknown, plain, idle]) for (const width of [28, 46]) {
     const lines = renderPanel(part, width, 18);
     assert.ok(lines.length > 1 && lines.length <= 18 && lines.every(line => textWidth(line) <= width), "fits " + width);
   }

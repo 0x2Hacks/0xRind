@@ -604,12 +604,14 @@ export function backgroundRows(snapshot, service, { now = Date.now() } = {}) {
   }
   const age = value => relativeTime(value, now);
   // What keeps an outdated Runtime on the old version: background tasks that no conversation
-  // waits on, which replacing it would end. `stale` says why the host was kept (see the Runtime).
-  const held = service?.runtime?.stale?.reason === "tasks" && (service.runtime.stale.unknown || service.runtime.stale.tasks > 0) ? service.runtime.stale : null;
+  // waits on, which replacing it would end. `stale` says why the host was kept (see the Runtime);
+  // with nothing left to hold it, the update simply waits for the next Rind start (`idle`).
+  const stale = service?.runtime?.stale;
+  const held = stale?.reason === "tasks" && (stale.unknown || stale.tasks > 0) ? stale : null;
   rows.push({ id: "section:services", kind: "section", title: "Services" },
     { id: "svc:management", kind: "service", title: "Agents management", up: Boolean(service), stale: Boolean(service?.stale),
       note: service ? "pid " + service.pid + " · up " + age(service.startedAt) + (service.stale ? " · update waiting" : "") : "not connected" },
-    { id: "svc:runtime", kind: "service", title: "Shared Runtime", up: Boolean(service?.runtime), stale: Boolean(service?.runtime?.stale || service?.runtime?.legacy), legacy: Boolean(service?.runtime?.legacy), held,
+    { id: "svc:runtime", kind: "service", title: "Shared Runtime", up: Boolean(service?.runtime), stale: Boolean(service?.runtime?.stale || service?.runtime?.legacy), legacy: Boolean(service?.runtime?.legacy), held, idle: stale?.reason === "idle",
       note: !service?.runtime ? "starts when a conversation needs it" : service.runtime.legacy ? "started by an older Rind · restart to update"
         : "pid " + service.runtime.pid + " · up " + age(service.runtime.startedAt) + " · " + service.runtime.busy + " running" + (service.runtime.stale ? " · update waiting" : "") });
   // A button, not a list entry: it is also reachable with S from anywhere on the page.
