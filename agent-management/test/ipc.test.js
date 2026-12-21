@@ -5,12 +5,13 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import net from "node:net";
 import { startServer } from "../dist/ipc.js";
 import { connectClient } from "../dist/client.js";
 import { managementBuildId } from "../dist/build.js";
 import { openStore } from "../dist/store.js";
 import { heldJob, lastTaskRecord, runtimeWithToolCalls, unansweringRuntime, until } from "../../runtime/test/helpers/background-runtime.mjs";
-import { connectSharedRuntime } from "../../runtime/dist/client/shared-runtime.js";
+import { connectSharedRuntime, sharedRuntimePaths } from "../../runtime/dist/client/shared-runtime.js";
 
 test("direct host can reconcile after restart while its model cannot revive an expired session", async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-restart-"));
@@ -263,6 +264,89 @@ test("a service attached to an outdated Runtime reports what holds the update as
   assert.deepEqual((await reported("idle")).stale, { reason: "idle", pid, busy: 0, attached: 0 });
   assert.equal((await probe.request("runtime/info")).pid, pid, "the same host throughout: the service replaced nothing");
   assert.doesNotMatch(await readFile(runtime.paths.log, "utf8"), /host stopped/, "nothing was stopped");
+});
+
+// Something listening where the shared Runtime of `home` listens that answers a new management
+// service as a host from an earlier build does: runtime/info with another build, runtime/observe
+// and runtime/sessions, and no other method. rind/tasks/running is a question it did not know.
+// Says which methods it was asked.
+async function outdatedRuntimeWithoutTheQuestion(home) {
+  const paths = sharedRuntimePaths(home);
+  await mkdir(paths.directory, { recursive: true });
+  await writeFile(paths.token, "outdated\n", { mode: 0o600 });
+  const asked = [];
+  const sockets = new Set();
+  const server = net.createServer(socket => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.setEncoding("utf8");
+    socket.on("error", () => {});
+    let buffer = "";
+    socket.on("data", chunk => {
+      buffer += chunk;
+      for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        let message;
+        try { message = JSON.parse(line); } catch { continue; }
+        asked.push(message.method);
+        const results = {
+          "runtime/info": { buildId: "0f1e2d3c4b5a6978", pid: 424242, startedAt: new Date().toISOString(), busy: 0, attached: 0, observed: true },
+          "runtime/observe": { pid: 424242 },
+          "runtime/sessions": { sessions: [] },
+        };
+        const answer = message.method in results
+          ? { id: message.id, result: results[message.method] }
+          : { id: message.id, error: { code: "METHOD_NOT_FOUND", message: "Unknown method: " + message.method } };
+        socket.write(JSON.stringify(answer) + "\n");
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(paths.endpoint, resolve));
+  return { asked, close: () => new Promise(resolve => { for (const socket of sockets) socket.destroy(); server.close(resolve); }) };
+}
+
+test("a service attached to a Runtime from an earlier build, which cannot say what it runs, keeps reporting that, asks again on every look without waiting, and stops nothing", { timeout: 60000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "rind-ipc-outdated-unknown-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const host = await outdatedRuntimeWithoutTheQuestion(home);
+  t.after(host.close);
+  const server = await startServer({ home, repoRoot: fileURLToPath(new URL("../..", import.meta.url)) });
+  t.after(() => server.close());
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const client = await connectClient({ endpoint: server.paths.endpoint, token: (await readFile(server.paths.token, "utf8")).trim() });
+  // Watching the page is what attaches the service to the host; nothing here starts a host.
+  await client.request("subscribe");
+  const stale = { reason: "tasks", pid: 424242, busy: 0, attached: 0, tasks: 0, unknown: true };
+  assert.deepEqual((await until(async () => (await client.request("serviceInfo")).runtime, "the service to attach to the host")).stale, stale);
+  const questions = () => host.asked.filter(method => method === "rind/tasks/running").length;
+
+  // Every look asks again, and none waits for the answer that will not come. A look that finds
+  // the question before it still out sends none, so it is looked again until its question came.
+  const before = questions();
+  const lookedAt = Date.now();
+  for (let look = 1; look <= 3; look++) {
+    await until(async () => {
+      const seen = questions();
+      assert.deepEqual((await client.request("serviceInfo")).runtime.stale, stale);
+      // The question of this look, if it sent one, reaches the host at once: it is in this process.
+      await until(() => questions() > seen, "the question to reach the host", 1000).catch(() => {});
+      return questions() > seen;
+    }, "look " + look + " to ask the host what it runs");
+  }
+  assert.ok(Date.now() - lookedAt < 5000, "no look waited for the answer");
+  assert.equal(questions() - before, 3, "asked what it runs again on every look");
+
+  // A stop that must end no task does not guess either.
+  await assert.rejects(client.request("serviceShutdown"), error => {
+    assert.equal(error.code, "SERVICE_BUSY");
+    assert.equal(error.message, "The Runtime did not say whether background tasks are still running. Nothing was stopped.");
+    assert.equal(error.details.background_tasks, null);
+    return true;
+  });
+  // The service started no host, so it stops none: not as it goes either.
+  await server.close();
+  assert.equal(host.asked.includes("runtime/shutdown"), false, "the host was never told to stop");
 });
 
 test("stopping with stopAgents ends a busy service, and the next client starts a fresh one", async t => {

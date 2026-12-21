@@ -70,9 +70,10 @@
   - `start: false` 的连接依次报 `busy`、`tasks`、`idle`，主机始终不被替换；对答不上的主机不接管。
 - `agent-management/test/ipc.test.js`（新 1 条，2026-12-21 扩成跟随原因变化的全流程）：真实 `startServer`，客户端 `subscribe`（触发 `watchRuntime` → `executionHost(false)`），发的时候对话的窗口还开着。`serviceInfo().runtime.stale` 依次报：`busy`（`attached: 1`）→ 窗口关闭 → `{ reason: "tasks", tasks: 1, unknown: false }` → 另一个窗口订阅这个对话 → `busy` → 它关闭 → 又是 `tasks` → 任务结束 → `idle`。全程主机 pid 不变，日志里没有 `host stopped`。
 - `frontend-cli/test/agents-model.test.js`、`agents-panel.test.js`：`held`、`idle`、四句面板文案，Background 面板的新文案在 28 和 46 列下完整显示。
+- `agent-management/test/ipc.test.js`（深验时于 2026-12-21 再加 1 条，为第一次切换而设）：真实 `startServer` 附着一台脚本写的早期构建主机——它答 `runtime/info`、`runtime/observe`、`runtime/sessions`，其余一律拒绝，正如生产主机 `184a414a` 对 `rind/tasks/running` 的反应（它的 worker 立刻答 `MethodNotFound`）。`serviceInfo` 每次都报 `{ reason: "tasks", tasks: 0, unknown: true }`，每次都重新问、不等答案；不带 `stopAgents` 的 `serviceShutdown` 被拒（`background_tasks: null`）；主机从未被叫停，管理服务自己退出时也没有。构建产物上的变异：让停机放行 `unknown` → 失败（Missing expected rejection）；让 `serviceInfo` 不再问这种主机 → 失败（没有问句到达主机）。
 - 变异验证：去掉 `checked()` 里的任务询问 → 运行时 3 条、管理服务 1 条失败；让 `start: false` 的连接也替换 → 运行时 2 条失败；`serviceInfo` 只给布尔、不再问任务数、只在原因已是 `tasks` 时才问、或不再回到 `busy` → 管理服务测试失败；`idle` 文案退回旧句 → 面板测试失败。
 - 深验时发现（2026-12-21）：[上一份需求](REQ-20261218-Agents-Stop-Counts-Background-Tasks.zh-CN.md)的「拒绝停止」测试在 `serviceShutdown` 答完 `stopping` 后就结束，第一个钩子去删目录时管理服务还在往里写最后的记录。这是测试里的竞态，机器有负载时 8 次全现，修复前的构建同样如此；测试现在等 `onShutdown`，并断言确实停了。
-- 三个包全量测试对照基线，失败名单没有变化：运行时 199 条 0 失败（2 条是需要 `RIND_DEEP_WAIT` 的可选项，跳过）；管理服务 133 条，1 条既有失败（`/tmp/.git`）；命令行 828 条，8 条既有的挂起和连带取消（`cli-input-actions.test.js`，自 `e6dcf2ff` 起）。
+- 三个包全量测试在最终构建上又跑了一遍（2026-12-21，P2 补修和上面新增的测试之后），对照基线失败名单没有变化：运行时 199 条 0 失败（需要 `RIND_DEEP_WAIT` 的 2 条可选项在全量里跳过，单独带上该变量跑 4/4，684 秒，60.1 秒交还、每次钳制后的等待 300.0 秒）；管理服务 134 条，1 条既有失败（`/tmp/.git`：「environment context missing Git Repository status」）；命令行 829 条 0 失败，8 条既有的挂起和连带取消（`cli-input-actions.test.js`，自 `e6dcf2ff` 起，这批改动没碰这个文件），1 条可选的浸泡测试跳过（`RIND_LONG_WAIT_SOAK`，没跑）。
 
 ## 6. 上线时要知道的
 
