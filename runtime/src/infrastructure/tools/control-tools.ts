@@ -785,6 +785,20 @@ export class ExternalTool {
       proc.stdout?.on("data", chunk => stdoutChunks.push(Buffer.from(chunk)));
       proc.stderr?.on("data", chunk => stderrChunks.push(Buffer.from(chunk)));
 
+      // A bridge can close its end of stdin before the request is written: it
+      // exits early, crashes on start, or is cancelled. A request larger than
+      // the pipe buffer (64 KiB on Linux) is then still queued, the write fails
+      // with EPIPE, and that error is emitted on proc.stdin, a stream that has
+      // no error handler of its own. Unhandled it is an uncaught exception, and
+      // it takes the shared Worker down with every session in it. So record it
+      // and never throw; the close handler decides by exit code, because the
+      // tool has already said what happened: non-zero means its stderr is the
+      // reason, zero means it answered.
+      let stdinErr: Error | null = null;
+      proc.stdin?.on("error", err => {
+        stdinErr = err;
+      });
+
       proc.on("error", err => {
         if (settled) return;
         settled = true;
@@ -800,7 +814,9 @@ export class ExternalTool {
         deregister();
         if (code !== 0) {
           const stderrText = Buffer.concat(stderrChunks).toString("utf8").slice(-2000);
-          reject(new Error(stderrText || "External tool failed."));
+          // stderr first. A tool that exits without a word gets the reason its
+          // request could not be written, when there is one.
+          reject(new Error(stderrText || stdinErr?.message || "External tool failed."));
           return;
         }
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
@@ -816,7 +832,11 @@ export class ExternalTool {
         params: parameters,
         runtimeSessionId: sessionId,
       });
-      proc.stdin?.end(payload, "utf8");
+      try {
+        proc.stdin?.end(payload, "utf8");
+      } catch (err) {
+        stdinErr = err instanceof Error ? err : new Error(String(err));
+      }
     });
   }
 
