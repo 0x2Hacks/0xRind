@@ -177,6 +177,16 @@ export function createRuntimeClient({
       stderrBuffer = (stderrBuffer + chunk).slice(-4096);
       onStderr(chunk);
     });
+    // The Worker can go away while a message is still being written to it: it
+    // exits on its own, is killed, or closes stdin first. The write then fails
+    // with EPIPE, which Node emits as an "error" on child.stdin. request()
+    // hears the same failure from its write callback and handleExit() from
+    // "close", so there is nothing for this handler to do. Without one, the
+    // "error" is an uncaught exception that ends the host, and with it every
+    // conversation a shared host serves. It stays for the life of the pipe:
+    // the writes receive() makes have no callback of their own, and a failure
+    // can land after the request it belonged to was already settled.
+    child.stdin.on("error", () => {});
     child.once("error", (error: Error) => {
       handleExit(null, null, error);
     });
