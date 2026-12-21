@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Want to use the CLI first? Read **[Getting work done: a CLI guide organized by scenario](guide/README.md)**. The pages below explain how the engine itself works.
 
-**[Open the full reading map: 9 groups, 52 articles](internals/README.md)**
+**[Open the full reading map: 9 groups, 53 articles](internals/README.md)**
 
 This series explains how Rind's current code works from five angles — system structure, execution timeline, data projection, capability extension, and reliability. Each article includes a Mermaid diagram, a mechanism explanation, and source-code and test entry points.
 
@@ -14,7 +14,7 @@ This series explains how Rind's current code works from five angles — system s
 | Worker and the execution kernel · 9 articles | [Worker lifecycle](internals/01-runtime/worker-lifecycle.md) |
 | Context and compaction · 7 articles | [Prompt assembly](internals/02-context/prompt-assembly.md) |
 | Persistence · 5 articles | [Session structure](internals/03-persistence/session-store.md) |
-| Tool system · 8 articles | [Tool registry](internals/04-tools/tool-registry.md) |
+| Tool system · 9 articles | [Tool registry](internals/04-tools/tool-registry.md) |
 | Long-running tasks and collaboration · 5 articles | [Managed tasks](internals/05-autonomy/managed-tasks.md) |
 | Models · 3 articles | [Provider adapters](internals/06-models/provider-adapters.md) |
 | Surfaces · 6 articles | [Interactive CLI](internals/07-surfaces/interactive-cli.md) |

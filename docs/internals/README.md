@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-This series contains **9 groups and 52 articles** of mechanism documentation. Each article starts from one question and one Mermaid diagram, explains the current implementation, the key sequences and the scope of guarantees, and attaches source-code and test entry points. The repository source code that this compilation is based on is authoritative; the test links exist to trace contracts and do not mean every test was run during this documentation pass. The "stateless" in quotes here means specifically **durable session state is on disk**: a Worker still holds in-flight tasks, cancellation signals, queues, and shared resources.
+This series contains **9 groups and 53 articles** of mechanism documentation. Each article starts from one question and one Mermaid diagram, explains the current implementation, the key sequences and the scope of guarantees, and attaches source-code and test entry points. The repository source code that this compilation is based on is authoritative; the test links exist to trace contracts and do not mean every test was run during this documentation pass. The "stateless" in quotes here means specifically **durable session state is on disk**: a Worker still holds in-flight tasks, cancellation signals, queues, and shared resources.
 
 ## The overall narrative
 
@@ -95,7 +95,7 @@ They explain "what is stored on disk" and "how the runtime interprets those reco
 | [Background task logs](03-persistence/task-journal.md) | How do appended facts, the Worker lease, deduplication, and the post-restart lost state support recovery? | Log and recovery sequence diagram |
 | [The usage ledger](03-persistence/usage-ledger.md) | What are the respective sources of sampling usage, compaction usage, session statistics, and summary reports? | Data lineage diagram |
 
-## 04 · The tool system (8 articles)
+## 04 · The tool system (9 articles)
 
 Start with the unified call chain, then explain why different tools need different resource and result contracts.
 
@@ -109,6 +109,7 @@ Start with the unified call chain, then explain why different tools need differe
 | [Web search and fetch](04-tools/web-tools.md) | How do search, fetching, session reuse, and bounded content preserve the tool contract? | Request data-flow diagram |
 | [User questions inside tools](04-tools/user-questions.md) | What is the relationship between suspended execution, protocol replies, and the non-interactive one-shot? | Question-and-answer sequence diagram |
 | [A plan is not a conversation](04-tools/plan.md) | How do update_plan's session file, snapshots, and the compaction handoff keep the plan visible? | Plan state diagram |
+| [External tools](04-tools/external-tools.md) | How does a request go out to a program or service Rind does not own, what makes the request body a contract, and why can no failure of the tool take the Worker down? | stdio sequence diagram |
 
 ## 05 · Long-running tasks, goals, and collaboration (5 articles)
 

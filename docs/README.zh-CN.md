@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 想先用起来？读 **[在 Rind 里干活：按场景查的 CLI 指南](guide/README.zh-CN.md)**。下面各篇解释引擎本身如何工作。
 
-**[打开完整阅读地图：9 组、52 篇](internals/README.zh-CN.md)**
+**[打开完整阅读地图：9 组、53 篇](internals/README.zh-CN.md)**
 
 从系统结构、执行时序、数据投影、能力扩展和可靠性五个角度，解释 Rind 当前代码如何工作。每篇都有 Mermaid 图、机制说明和源码/测试入口。
 
@@ -14,7 +14,7 @@ English | [简体中文](README.md)
 | Worker 与执行内核 · 9 篇 | [Worker 生命周期](internals/01-runtime/worker-lifecycle.zh-CN.md) |
 | 上下文与压缩 · 7 篇 | [提示来源](internals/02-context/prompt-assembly.zh-CN.md) |
 | 持久化 · 5 篇 | [会话结构](internals/03-persistence/session-store.zh-CN.md) |
-| 工具系统 · 8 篇 | [工具注册](internals/04-tools/tool-registry.zh-CN.md) |
+| 工具系统 · 9 篇 | [工具注册](internals/04-tools/tool-registry.zh-CN.md) |
 | 长任务与协作 · 5 篇 | [后台任务](internals/05-autonomy/managed-tasks.zh-CN.md) |
 | 模型 · 3 篇 | [供应商适配](internals/06-models/provider-adapters.zh-CN.md) |
 | Surface · 6 篇 | [交互式 CLI](internals/07-surfaces/interactive-cli.zh-CN.md) |
