@@ -53,7 +53,7 @@
 | Agents › Background 面板（`frontend-cli/lib/agents-detail.js`） | 「Agents, tasks and the shared Runtime keep working until you stop them here」→ Agent 一直跑到你在这里停；共享 Runtime 在关窗 15 到 30 分钟后退出，没人等的任务随之结束 |
 | `docs/agents-management.{md,zh-CN.md}` | 「离开 Rind」一行、Background 页一段、「Agent、任务与共享 Runtime 常驻运行」一句；更新一节加「运行时有后台任务在跑」一条。更正英文版「被管理服务观察着的 Runtime 永不会被换掉」：观察连接不算窗口，空闲时照样会被换 |
 | `docs/guide/background.{md,zh-CN.md}` | 新增「后台任务能跑多久」一节 |
-| `docs/guide/restart.{md,zh-CN.md}` | 第 2 条：B 落地后，构建之后、停机之前运行 `rind` 命令不再结束后台任务；第 0 步：第三个盲区，以及不分构建都能用的只读办法（看 worker 的子进程）；第 4 步：第一次换到这批构建时旧主机不认识这一问，用 `--all` |
+| `docs/guide/restart.{md,zh-CN.md}` | 第 2 条：B 落地后，构建之后、停机之前运行 `rind` 命令不再结束后台任务；第 0 步：第三个盲区，以及不分构建都能用的只读办法（看 worker 的子进程）；第 4 步：第一次换到这批构建时旧主机不认识这一问，用 `--all`。第 4 步又一处（2026-12-21 深验时发现）：退出页面再进来不算重启，但留在旧版本的是共享 Runtime 和它的 worker，旧构建的管理服务在没有 Agent 干活时会被第一个新客户端替换 |
 | [上一份需求](REQ-20261218-Agents-Stop-Counts-Background-Tasks.zh-CN.md)第 7、9 节 | 第 7 节「不要运行任何 `rind` 命令」改为只对早于 2026-12-21 的客户端成立；第 9 节更正管理服务发 `if_idle` 的条件，记录决定和 11-02 实例 |
 
 没改的两句：「ctrl+c again to leave Rind · agents keep running」和「Left Rind · N agents keep working in the background」——说的都是 Agent，属实。

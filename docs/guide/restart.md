@@ -101,7 +101,7 @@ On the first switch to a build from 2026-12-18 or later, the host still runs the
 
 All three exit with code 1 and stop nothing. Come back when the work finishes, or add `--all` once interrupting it is explicitly accepted.
 
-Leaving the `rind agents` page and opening it again is **not** a restart: the page has loaded its own new code, and the three background processes are still the old ones.
+Leaving the `rind agents` page and opening it again is **not** a restart: the page has loaded its own new code, and the shared Runtime and its worker are still the old ones; a management service from the old build is replaced by the first new client only when no agent is working, and that stops nothing.
 
 To confirm everything has stopped, this must print nothing:
 
