@@ -54,6 +54,7 @@ The CLI's keys and commands on a single screen. Come back to this page when you 
 | `rind run --prompt <text> [--dir <path>] [--session <id>]` | One-shot run, answer to stdout |
 | `rind send --session <id> "<prompt>"` | Deliver input to the target session |
 | `rind config set model\|effort <value> --folder [dir] [--connection <id>]`, `rind config unset ...` | Directory-level defaults |
+| `rind external-tools check [dir] [--file <path>]... [--json]` | Validate external tool config the way a session in `dir` loads it; exit code 1 if something is rejected |
 | `rind tour [page]` | Simulated demo tour |
 | `rind agents ...` | Team management, see [Hand the work to a team](teams.md) |
 | `rind --help`, `rind --version` | Help and version |

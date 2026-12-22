@@ -54,6 +54,7 @@ English | [简体中文](cheatsheet.zh-CN.md)
 | `rind run --prompt <text> [--dir <path>] [--session <id>]` | 一次性运行，答案进 stdout |
 | `rind send --session <id> "<prompt>"` | 向目标会话投递输入 |
 | `rind config set model\|effort <值> --folder [dir] [--connection <id>]`、`rind config unset ...` | 目录级默认值 |
+| `rind external-tools check [dir] [--file <path>]... [--json]` | 按位于 `dir` 的会话加载的方式校验外部工具配置；有被拒项时退出码为 1 |
 | `rind tour [page]` | 模拟演示导览 |
 | `rind agents ...` | 团队管理，见[把工作派给一个团队](teams.zh-CN.md) |
 | `rind --help`、`rind --version` | 帮助与版本 |

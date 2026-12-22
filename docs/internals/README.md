@@ -109,7 +109,7 @@ Start with the unified call chain, then explain why different tools need differe
 | [Web search and fetch](04-tools/web-tools.md) | How do search, fetching, session reuse, and bounded content preserve the tool contract? | Request data-flow diagram |
 | [User questions inside tools](04-tools/user-questions.md) | What is the relationship between suspended execution, protocol replies, and the non-interactive one-shot? | Question-and-answer sequence diagram |
 | [A plan is not a conversation](04-tools/plan.md) | How do update_plan's session file, snapshots, and the compaction handoff keep the plan visible? | Plan state diagram |
-| [External tools](04-tools/external-tools.md) | How does a request go out to a program or service Rind does not own, what makes the request body a contract, and why can no failure of the tool take the Worker down? | stdio sequence diagram |
+| [External tools](04-tools/external-tools.md) | How does a request go out to a program or service Rind does not own, what makes the request body a contract, why can no failure of the tool take the Worker down, and where does a rejected config become visible? | stdio sequence diagram |
 
 ## 05 · Long-running tasks, goals, and collaboration (5 articles)
 

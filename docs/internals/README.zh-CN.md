@@ -109,7 +109,7 @@ flowchart LR
 | [Web 搜索与抓取](04-tools/web-tools.zh-CN.md) | 搜索、抓取、会话复用与有界内容如何保持工具契约？ | 请求数据流图 |
 | [工具中的用户问答](04-tools/user-questions.zh-CN.md) | 执行暂停、协议答复和无交互 one-shot 之间是什么关系？ | 问答时序图 |
 | [计划不是对话](04-tools/plan.zh-CN.md) | update_plan 的会话文件、快照和压缩交接怎样保持计划可见？ | 计划状态图 |
-| [外部工具](04-tools/external-tools.zh-CN.md) | 请求怎样发给 Rind 不拥有的程序或服务，请求体凭什么成为契约，工具的任何失败为什么打不倒 Worker？ | stdio 时序图 |
+| [外部工具](04-tools/external-tools.zh-CN.md) | 请求怎样发给 Rind 不拥有的程序或服务，请求体凭什么成为契约，工具的任何失败为什么打不倒 Worker，配置被拒又在哪里变得可见？ | stdio 时序图 |
 
 ## 05 · 长任务、目标与协作（5 篇）
 
