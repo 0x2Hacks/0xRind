@@ -430,3 +430,96 @@ test("AgentRuntime: without rejections there is no notice and the re-check is ne
   assert.equal(checks, 0, "a clean config is never re-checked");
   assert.ok(client.seen.at(-1).filter(m => m.role === "system").every(m => !String(m.content).includes("external_tools_notice")));
 });
+
+test("AgentRuntime: the notice stays out of the compaction summary and comes back after it", async t => {
+  const tmp = mkTmp(t);
+  const workspace = path.join(tmp, "workspace");
+  fs.mkdirSync(workspace);
+  const store = new JsonlSessionStore({
+    sessionDir: path.join(tmp, "sessions"),
+    workspaceRoot: workspace,
+    model: "scripted-model",
+    provider: "openai",
+    systemPrompt: "System prompt.",
+  });
+  await store.initialize();
+  await store.persistUserInput("Historical context item alpha ".repeat(1500));
+  await store.persistMessage("assistant", "Completed alpha work ".repeat(1500));
+
+  // Records the summariser's input (create) separately from the model's requests (stream).
+  const summariserInputs = [];
+  const modelRequests = [];
+  const client = {
+    model: "scripted-model",
+    async create(messages) {
+      summariserInputs.push(structuredClone(messages));
+      return { content: "Summary: alpha module finished.", tool_calls: [], usage: { input_tokens: 90, output_tokens: 30, cached_input_tokens: 10, reasoning_output_tokens: 5 }, reasoning_content: null, finish_reason: "stop" };
+    },
+    async *stream(messages) {
+      modelRequests.push(structuredClone(messages));
+      yield { kind: "text_delta", text: "Proceeding." };
+      yield { kind: "usage", usage: { input_tokens: 110, output_tokens: 25, cached_tokens: 22, reasoning_tokens: 4 } };
+      yield { kind: "completed", stop_reason: "stop" };
+    },
+  };
+  const registry = new DefaultToolRegistry([]);
+  // The window sits at 1.35x the history: above the 50% auto-compact threshold,
+  // yet the summary budget holds the whole history. With a tiny window the
+  // summariser drops the oldest messages for budget reasons alone, which would
+  // hide whether system messages reach it at all. (The budget derives its
+  // limits at construction, so it is built with the final window, not resized.)
+  const historyTokens = new ContextEstimator(new ContextBudget({ contextWindowTokens: 1 << 20 }))
+    .estimateMessages(await store.getMessagesSlice()).estimated_input_tokens;
+  assert.ok(historyTokens > 1000, `the history is long enough to compact (${historyTokens} tokens)`);
+  const estimator = new ContextEstimator(
+    new ContextBudget({ contextWindowTokens: Math.ceil(historyTokens * 1.35), autoCompactTokenLimitPercent: 50 }),
+  );
+  const runtime = new AgentRuntime({
+    turnRunner: new TurnRunner({
+      chatClient: client,
+      toolProcessor: new ToolCallProcessor({ toolExecutor: new ToolExecutor(registry), toolResultNormalizer: new ToolResultNormalizer() }),
+      streamParser: new MessageStreamParser(),
+      toolSchemas: registry.schemas,
+      contextManager: new ContextManager({ estimator }),
+      compactionService: new CompactionService(),
+    }),
+    sessionStore: store,
+    runtimeSystemMessages: [{ role: "system", content: '<service name="alpha">\nUse alpha.\n</service>', _context_kind: "external_tools_slot" }],
+    externalToolNotice: { rejected: [issue()], refresh: async () => null },
+  });
+  const events = [];
+  for await (const event of runtime.runTurn({ query: "Start beta work" })) events.push(event);
+  assert.ok(events.some(event => event.type === "context_compacted"), "the turn really compacted");
+  assert.equal(summariserInputs.length, 1, "one summariser call");
+
+  // The summariser did read the history (so nothing was dropped for budget)…
+  const summariserInput = JSON.stringify(summariserInputs[0]);
+  assert.ok(summariserInput.includes("Completed alpha work"), "the summariser saw the history");
+  assert.ok(!summariserInput.includes("did not fit the summary budget"), "nothing was dropped for budget");
+  // …but never the notice, so no summary can be derived from it.
+  for (const needle of ["<external_tools_notice>", "/team/.rind/external-tools.json", "version must be 1", "Report this to the user", "Use alpha."]) {
+    assert.equal(summariserInput.includes(needle), false, `the summariser input carries ${needle}`);
+  }
+
+  // The next model request: main prompt, service block, notice, then the
+  // compact continuation pair, then the retained query. The notice is there
+  // once, still the last runtime system message, so the model keeps knowing.
+  assert.equal(modelRequests.length, 1);
+  const request = modelRequests[0];
+  const contents = request.filter(m => m.role === "system").map(m => String(m.content));
+  assert.equal(contents.filter(c => c.includes("<external_tools_notice>")).length, 1);
+  const noticeAtSystem = contents.findIndex(c => c.includes("<external_tools_notice>"));
+  assert.ok(noticeAtSystem > contents.findIndex(c => c.includes('<service name="alpha">')), "still after the mounted services");
+  assert.equal(noticeAtSystem, contents.length - 1, "and still the last system message");
+  const noticeAt = request.findIndex(m => String(m.content).includes("<external_tools_notice>"));
+  const continuationAt = request.findIndex(m => m.role === "user" && String(m.content).includes("compacted"));
+  assert.equal(continuationAt, noticeAt + 1, "the compact continuation follows the notice");
+  const tail = request.slice(continuationAt);
+  assert.deepEqual(tail.map(m => m.role), ["user", "assistant", "user"], "continuation, handoff summary, then the retained query");
+  assert.ok(String(tail[0].content).startsWith("Continue from the compacted conversation state."));
+  assert.equal(String(tail[1].content), "Summary: alpha module finished.", "the handoff is the summary the summariser wrote");
+  assert.equal(String(tail[2].content), "Start beta work", "the query of this turn is retained after the handoff");
+
+  const persisted = fs.readFileSync(path.join(tmp, "sessions", store.sessionId, "messages.jsonl"), "utf8");
+  assert.ok(!persisted.includes("<external_tools_notice>") && !persisted.includes("/team/.rind/external-tools.json"), "never persisted, compaction included");
+});
