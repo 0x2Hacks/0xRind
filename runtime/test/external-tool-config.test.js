@@ -1133,3 +1133,239 @@ test("loadExternalToolConfigSlots: constraint keywords (enum/min/max/additionalP
   assert.deepEqual(parameters.properties.limit.maximum, 15);
   assert.deepEqual(parameters.properties.status.enum, ["active", "archived"]);
 });
+
+// ===== Structured issues: rejected vs note, redacted `actual`, `sources` =====
+
+const loadOnly = (file, workspaceRoot = null) =>
+  loadExternalToolConfigSlots({ userConfigPath: file, workspaceRoot, builtinToolNames: BUILTIN_TOOL_NAMES });
+
+test("issues: file_version reports the actual number and nothing else loads", t => {
+  const workspace = mkWorkspace(t);
+  const file = writeConfig(t, workspace, "v5.json", { version: 5, services: [stdioService()] });
+  const loaded = loadOnly(file);
+  assert.deepEqual(loaded.slots, []);
+  assert.equal(loaded.rejected.length, 1);
+  const [issue] = loaded.rejected;
+  assert.equal(issue.kind, "rejected");
+  assert.equal(issue.code, "file_version");
+  assert.equal(issue.source, file);
+  assert.equal(issue.service, null);
+  assert.equal(issue.tool, null);
+  assert.equal(issue.expected, "version == 1");
+  assert.deepEqual(issue.actual, { kind: "version", value: 5 });
+  assert.equal(issue.message, `[external-tools] skipped config ${file}: version must be 1 (got 5)`);
+  assert.deepEqual(loaded.notes, []);
+  assert.deepEqual(loaded.sources, [file]);
+  assert.deepEqual(loaded.warnings, [issue.message], "stderr is the issue's own line");
+});
+
+test("issues: file-level checks are split so each names what is wrong", t => {
+  const workspace = mkWorkspace(t);
+  const expect = (name, config, code, reason, actual) => {
+    const file = writeConfig(t, workspace, name, config);
+    const loaded = loadOnly(file);
+    assert.equal(loaded.rejected.length, 1, name);
+    const [issue] = loaded.rejected;
+    assert.equal(issue.code, code, name);
+    assert.equal(issue.message, `[external-tools] skipped config ${file}: ${reason}`, name);
+    assert.deepEqual(issue.actual, actual, name);
+  };
+  expect("array.json", [], "file_not_object", "config must be a JSON object (got array)", { kind: "type", value: "array" });
+  expect("services-object.json", { version: 1, services: {} }, "file_services_not_array", "services must be an array (got object)", { kind: "type", value: "object" });
+  expect("services-missing.json", { version: 1 }, "file_services_not_array", "services must be an array (got undefined)", { kind: "type", value: "undefined" });
+  expect("version-missing.json", { services: [] }, "file_version", "version must be 1 (got undefined)", { kind: "type", value: "undefined" });
+  expect("version-string.json", { version: "1", services: [] }, "file_version", 'version must be 1 (got string "1")', { kind: "identifier", value: "1" });
+  expect("version-odd.json", { version: "not a version, just long text with spaces", services: [] }, "file_version", "version must be 1 (got string)", { kind: "type", value: "string" });
+});
+
+test("issues: unusable config files get a file-level code without echoing content", t => {
+  const workspace = mkWorkspace(t);
+  const corrupt = path.join(workspace, "corrupt.json");
+  fs.writeFileSync(corrupt, '{"version": 1, "services": [ DOCUMENT_TEXT_THAT_MUST_NOT_LEAK ]}');
+  const [unparseable] = loadOnly(corrupt).rejected;
+  assert.equal(unparseable.code, "file_unparseable");
+  assert.deepEqual(unparseable.actual, { kind: "error", value: "SyntaxError" });
+  assert.ok(!JSON.stringify(unparseable).includes("DOCUMENT_TEXT"), "no document text in the structured issue");
+
+  const writable = writeConfig(t, workspace, "writable.json", { version: 1, services: [stdioService()] }, 0o666);
+  const [worldWritable] = loadOnly(writable).rejected;
+  assert.equal(worldWritable.code, "file_world_writable");
+  assert.equal(worldWritable.actual, null);
+  assert.equal(worldWritable.message, `[external-tools] skipped config ${writable}: config file must not be other-writable (chmod 600)`);
+
+  const directory = path.join(workspace, "directory.json");
+  fs.mkdirSync(directory);
+  const [notRegular] = loadOnly(directory).rejected;
+  assert.equal(notRegular.code, "file_not_regular");
+  assert.equal(notRegular.message, `[external-tools] skipped config ${directory}: not a regular file`);
+
+  const locked = writeConfig(t, workspace, "locked.json", { version: 1, services: [stdioService()] });
+  fs.chmodSync(locked, 0o000);
+  const unreadable = loadOnly(locked);
+  fs.chmodSync(locked, 0o600);
+  const [noAccess] = unreadable.rejected;
+  assert.equal(noAccess.code, "file_unreadable");
+  assert.deepEqual(noAccess.actual, { kind: "error", value: "EACCES" });
+  assert.deepEqual(unreadable.sources, [locked], "a file that exists but cannot be read is still a source to re-check");
+});
+
+test("issues: directory gating and the depth cap are notes, never rejections", t => {
+  const workspace = mkWorkspace(t);
+  const elsewhere = mkWorkspace(t);
+  const file = writeConfig(t, workspace, "gated.json", {
+    version: 1,
+    services: [stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: [elsewhere] } })],
+  });
+  const gated = loadOnly(file, workspace);
+  assert.deepEqual(gated.slots, []);
+  assert.deepEqual(gated.rejected, [], "a gated service is expected behaviour, not a failure");
+  assert.equal(gated.notes.length, 1);
+  assert.equal(gated.notes[0].code, "service_not_mounted");
+  assert.equal(gated.notes[0].service, "gated");
+  assert.equal(gated.notes[0].source, file);
+  assert.match(gated.notes[0].message, /"gated" not mounted/);
+
+  let deep = workspace;
+  for (let i = 0; i < 70; i++) {
+    deep = path.join(deep, "d");
+    fs.mkdirSync(deep, { recursive: true });
+  }
+  const capped = loadOnly(null, deep);
+  assert.deepEqual(capped.rejected, []);
+  assert.equal(capped.notes.length, 1);
+  assert.equal(capped.notes[0].code, "ancestor_depth_cap");
+  assert.match(capped.notes[0].message, /stopped after 64 levels/);
+});
+
+test("issues: limit breaches carry lengths, never the text that was too long", t => {
+  const workspace = mkWorkspace(t);
+  const instructionsMarker = "INSTRUCTIONS_SECRET_" + "x".repeat(2100);
+  const descriptionMarker = "DESCRIPTION_SECRET_" + "y".repeat(600);
+  const file = writeConfig(t, workspace, "long.json", {
+    version: 1,
+    services: [
+      stdioService({ name: "wordy", instructions: instructionsMarker }),
+      stdioService({ name: "alpha", tools: [toolDecl("alpha", "ping", { description: descriptionMarker })] }),
+    ],
+  });
+  const loaded = loadOnly(file);
+  const byCode = new Map(loaded.rejected.map(issue => [issue.code, issue]));
+  assert.equal(byCode.size, 3);
+  assert.equal(byCode.get("service_no_valid_tools").service, "alpha", "the service then falls to the no-valid-tools check");
+  const instructions = byCode.get("service_instructions_too_long");
+  assert.equal(instructions.service, "wordy");
+  assert.equal(instructions.expected, "instructions <= 2000 chars");
+  assert.equal(instructions.actual.kind, "length");
+  assert.equal(instructions.actual.limit, 2000);
+  assert.equal(instructions.actual.value, instructionsMarker.length);
+  const description = byCode.get("tool_description_too_long");
+  assert.equal(description.service, "alpha");
+  assert.equal(description.tool, "alpha_ping");
+  assert.deepEqual(description.actual, { kind: "length", value: descriptionMarker.length, limit: 500 });
+  const serialized = JSON.stringify(loaded) ;
+  assert.ok(!serialized.includes("INSTRUCTIONS_SECRET"));
+  assert.ok(!serialized.includes("DESCRIPTION_SECRET"));
+});
+
+test("issues: a rejected config never leaks secrets through structured fields", t => {
+  const workspace = mkWorkspace(t);
+  const secrets = {
+    env: "ENV_VALUE_s3cr3t",
+    command: "/opt/SECRET_CMD_bin/bridge",
+    arg: "ARG_VALUE_s3cr3t",
+    baseUrl: "http://203.0.113.9/SECRET_PATH",
+    authEnv: "SECRET_AUTH_ENV_NAME",
+    instructions: "INSTR_s3cr3t",
+  };
+  const file = writeConfig(t, workspace, "secrets.json", {
+    version: 1,
+    services: [
+      stdioService({
+        name: "leaky",
+        transport: "http",
+        base_url: secrets.baseUrl,
+        auth_env: secrets.authEnv,
+        instructions: secrets.instructions,
+        args: [secrets.arg],
+        env: { TOKEN: secrets.env },
+        command: secrets.command,
+      }),
+    ],
+  });
+  const loaded = loadOnly(file);
+  assert.deepEqual(loaded.slots, []);
+  assert.equal(loaded.rejected.length, 1);
+  const [issue] = loaded.rejected;
+  assert.equal(issue.code, "service_base_url_invalid");
+  assert.equal(issue.actual, null);
+  const serialized = JSON.stringify(loaded);
+  for (const [label, value] of Object.entries(secrets)) {
+    assert.ok(!serialized.includes(value), `${label} value must not leak`);
+  }
+});
+
+test("issues: stderr is exactly issues.map(message), and rejected/notes partition it in order", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "Team");
+  const seat = path.join(team, "agents", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  const userConfigPath = writeConfig(t, root, "user.json", {
+    version: 1,
+    services: [
+      stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: ["/definitely/elsewhere"] } }),
+      stdioService({ name: "bad name" }),
+      stdioService({ tools: [toolDecl("alpha", "x", { description: "z".repeat(600) })] }),
+    ],
+  });
+  writeLayer(path.join(team, ".rind"), []);
+  fs.writeFileSync(path.join(team, ".rind", "external-tools.json"), "{ not json");
+  const loaded = loadExternalToolConfigSlots({ userConfigPath, workspaceRoot: seat, builtinToolNames: BUILTIN_TOOL_NAMES });
+  assert.ok(loaded.warnings.length >= 3, JSON.stringify(loaded.warnings));
+  assert.deepEqual(loaded.warnings, loaded.issues.map(issue => issue.message));
+  assert.deepEqual(loaded.rejected, loaded.issues.filter(issue => issue.kind === "rejected"));
+  assert.deepEqual(loaded.notes, loaded.issues.filter(issue => issue.kind === "note"));
+  assert.equal(loaded.rejected.length + loaded.notes.length, loaded.issues.length);
+  assert.deepEqual(
+    loaded.issues.map(issue => `${issue.kind}:${issue.code}`),
+    ["rejected:service_name_invalid", "rejected:tool_description_too_long", "rejected:service_no_valid_tools", "note:service_not_mounted", "rejected:file_unparseable"],
+  );
+  for (const issue of loaded.issues) {
+    assert.equal(typeof issue.code, "string");
+    assert.equal(typeof issue.expected, "string");
+    assert.equal(typeof issue.source, "string");
+    assert.ok(issue.service === null || typeof issue.service === "string");
+    assert.ok(issue.tool === null || typeof issue.tool === "string");
+  }
+});
+
+test("issues: sources lists every consulted file in read order; global dedup names the file it came from", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "Team");
+  const seat = path.join(team, "agents", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  // "alpha_beta_ping" is a legal name for both service "alpha" and service "alpha_beta".
+  const userConfigPath = writeConfig(t, root, "user.json", {
+    version: 1,
+    services: [stdioService({ name: "alpha", tools: [toolDecl("alpha", "beta_ping")] })],
+  });
+  const teamConfig = writeLayer(path.join(team, ".rind"), [stdioService({ name: "alpha_beta", tools: [toolDecl("alpha_beta", "ping")] })]);
+  const loaded = loadExternalToolConfigSlots({ userConfigPath, workspaceRoot: seat, builtinToolNames: BUILTIN_TOOL_NAMES });
+  assert.deepEqual(loaded.slots.map(slot => slot.serviceName), ["alpha"]);
+  assert.deepEqual(loaded.sources, [userConfigPath, teamConfig], "user config first, then ancestors outer -> inner");
+  const deduped = loaded.rejected.find(issue => issue.code === "tool_name_duplicate_global");
+  assert.ok(deduped, JSON.stringify(loaded.rejected));
+  assert.equal(deduped.source, teamConfig, "the global pass knows which file declared the losing tool");
+  assert.equal(deduped.service, "alpha_beta");
+  assert.equal(deduped.tool, "alpha_beta_ping");
+  assert.equal(loaded.rejected.at(-1).code, "service_no_unique_tools");
+  assert.equal(loaded.rejected.at(-1).source, teamConfig);
+});
+
+test("issues: stderr keeps printing an invalid service name; the structured field does not carry it", t => {
+  const workspace = mkWorkspace(t);
+  const file = writeConfig(t, workspace, "badname.json", { version: 1, services: [stdioService({ name: "Bad Name" })] });
+  const [issue] = loadOnly(file).rejected;
+  assert.equal(issue.code, "service_name_invalid");
+  assert.equal(issue.service, null);
+  assert.equal(issue.message, '[external-tools] skipped service "Bad Name": name must match ^[a-z][a-z0-9_-]{0,15}$');
+});

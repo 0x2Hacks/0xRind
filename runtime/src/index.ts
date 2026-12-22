@@ -3,6 +3,7 @@ export * from "./domain/errors.js";
 export * from "./domain/cancellation.js";
 export * from "./domain/events.js";
 export * from "./domain/models.js";
+export * from "./domain/external-tools.js";
 export * from "./prompts.js";
 export * from "./infrastructure/paths.js";
 export * from "./infrastructure/settings.js";

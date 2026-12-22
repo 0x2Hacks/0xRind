@@ -3,6 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { ExternalTool, HostToolDeclaration, parseLoopbackBaseUrl } from "./tools/control-tools.js";
 import type { ToolParametersSchema } from "./tools/registry.js";
+import { issueTypeName, safeIssueIdentifier } from "../domain/external-tools.js";
+import type {
+  ExternalToolIssue,
+  ExternalToolIssueActual,
+  ExternalToolIssueKind,
+} from "../domain/external-tools.js";
 
 /**
  * Multi-slot ExternalTool configuration loader (phase 1, Rind core).
@@ -16,6 +22,12 @@ import type { ToolParametersSchema } from "./tools/registry.js";
  * every layer. The main agent-management slot is untouched: this module only
  * produces the extra slots (`extra[]`), and every failure degrades to a
  * warning — a broken config file must never block session startup.
+ *
+ * The loader is a pure function of its arguments and the config files: it
+ * reads, never writes, and never logs. Every problem it finds becomes one
+ * ordered `issues[]` entry (kind "rejected" or "note"); `warnings` is exactly
+ * `issues.map(issue => issue.message)`, so stderr, the per-source state file
+ * and `rind external-tools check` can never disagree.
  */
 
 export const EXTERNAL_TOOLS_CONFIG_FILENAME = "external-tools.json";
@@ -35,17 +47,88 @@ const MAX_RESPONSE_BYTES_CAP = 1024 * 1024;
 
 export interface LoadedExternalToolConfig {
   slots: ExternalTool[];
+  /**
+   * Every issue as one stderr line, in issue order. Structurally
+   * `issues.map(issue => issue.message)`.
+   */
   warnings: string[];
+  /** Every rejected and note item of this load, in the order it was found. */
+  issues: ExternalToolIssue[];
+  /** `issues` where `kind === "rejected"`: config that did not take effect. */
+  rejected: ExternalToolIssue[];
+  /** `issues` where `kind === "note"`: expected behaviour, not a failure. */
+  notes: ExternalToolIssue[];
+  /**
+   * Every config file that exists and was consulted, in read order (user
+   * config first, then ancestors outer -> inner). What a session re-stats to
+   * notice a later edit of an already-rejected config.
+   */
+  sources: string[];
 }
 
 interface ParsedService {
   name: string;
+  /** Config file this service was declared in. */
+  source: string;
   tool: ExternalTool;
   mount: { mode: "always" | "project"; cwdPrefixes: readonly string[] };
 }
 
-function warn(warnings: string[], service: string, reason: string): void {
-  warnings.push(`[external-tools] skipped service "${service}": ${reason}`);
+interface IssueInput {
+  code: string;
+  source: string;
+  expected: string;
+  message: string;
+  kind?: ExternalToolIssueKind;
+  service?: string | null;
+  tool?: string | null;
+  actual?: ExternalToolIssueActual | null;
+}
+
+function record(issues: ExternalToolIssue[], input: IssueInput): void {
+  issues.push({
+    kind: input.kind ?? "rejected",
+    code: input.code,
+    source: input.source,
+    service: input.service ?? null,
+    tool: input.tool ?? null,
+    expected: input.expected,
+    actual: input.actual ?? null,
+    message: input.message,
+  });
+}
+
+/**
+ * A whole service (or every tool in it) was skipped. `shown` is the name as
+ * stderr has always printed it; the structured `service` field only carries a
+ * name that passed its own format check.
+ */
+function skipService(
+  issues: ExternalToolIssue[],
+  input: Omit<IssueInput, "message" | "service" | "kind"> & {
+    service: string | null;
+    shown?: string;
+    reason: string;
+  },
+): void {
+  const { reason, shown, ...rest } = input;
+  record(issues, {
+    ...rest,
+    service: input.service,
+    message: `[external-tools] skipped service "${shown ?? input.service ?? "?"}": ${reason}`,
+  });
+}
+
+/** The config file itself is unusable; nothing in it is loaded. */
+function skipConfig(
+  issues: ExternalToolIssue[],
+  input: Omit<IssueInput, "message" | "service" | "tool" | "kind"> & { reason: string },
+): void {
+  const { reason, ...rest } = input;
+  record(issues, {
+    ...rest,
+    message: `[external-tools] skipped config ${input.source}: ${reason}`,
+  });
 }
 
 function expandEnvRefs(value: string): string {
@@ -67,22 +150,127 @@ function asString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function readFileIfPresent(file: string): { present: boolean; raw: string | null; error: string | null } {
+function typeActual(value: unknown): ExternalToolIssueActual {
+  return { kind: "type", value: issueTypeName(value) };
+}
+
+/**
+ * `version must be 1 (got 5)`: a number is reported as-is; a short plain
+ * string is quoted; anything else is reported by type only.
+ */
+function describeVersion(value: unknown): { text: string; actual: ExternalToolIssueActual } {
+  if (typeof value === "number") return { text: String(value), actual: { kind: "version", value } };
+  const type = issueTypeName(value);
+  const identifier = safeIssueIdentifier(value);
+  if (identifier !== null) {
+    return { text: `${type} "${identifier}"`, actual: { kind: "identifier", value: identifier } };
+  }
+  return { text: type, actual: { kind: "type", value: type } };
+}
+
+type ConfigFileErrorKind = "not_regular" | "world_writable" | "unreadable";
+
+interface ConfigFileError {
+  kind: ConfigFileErrorKind;
+  /** The stderr text, unchanged from before this was structured. */
+  message: string;
+  /** `EACCES`-style code, or the error class name when there is no code. */
+  code: string | null;
+}
+
+interface RawConfigFile {
+  /** True only for an existing regular file (what `sources` tracks). */
+  isFile: boolean;
+  raw: string | null;
+  error: ConfigFileError | null;
+}
+
+function readFileIfPresent(file: string): RawConfigFile {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(file);
   } catch {
-    return { present: false, raw: null, error: null };
+    return { isFile: false, raw: null, error: null };
   }
-  if (!stat.isFile()) return { present: false, raw: null, error: "not a regular file" };
+  if (!stat.isFile()) {
+    return {
+      isFile: false,
+      raw: null,
+      error: { kind: "not_regular", message: "not a regular file", code: null },
+    };
+  }
   // The config may carry secrets via env references; refuse world-writable files.
   if (stat.mode & 0o002) {
-    return { present: false, raw: null, error: "config file must not be other-writable (chmod 600)" };
+    return {
+      isFile: true,
+      raw: null,
+      error: {
+        kind: "world_writable",
+        message: "config file must not be other-writable (chmod 600)",
+        code: null,
+      },
+    };
   }
   try {
-    return { present: true, raw: fs.readFileSync(file, "utf8"), error: null };
+    return { isFile: true, raw: fs.readFileSync(file, "utf8"), error: null };
   } catch (exc) {
-    return { present: false, raw: null, error: (exc as Error).message || String(exc) };
+    const error = exc as NodeJS.ErrnoException;
+    return {
+      isFile: true,
+      raw: null,
+      error: {
+        kind: "unreadable",
+        message: error.message || String(exc),
+        code: safeIssueIdentifier(error.code) ?? safeIssueIdentifier(error.name),
+      },
+    };
+  }
+}
+
+function recordConfigFileError(issues: ExternalToolIssue[], file: string, error: ConfigFileError): void {
+  const code = `file_${error.kind}`;
+  const expected =
+    error.kind === "not_regular"
+      ? "config path is a regular file"
+      : error.kind === "world_writable"
+        ? "config file has no other-write bit (chmod 600)"
+        : "config file is readable";
+  const actual: ExternalToolIssueActual | null =
+    error.kind === "unreadable" && error.code ? { kind: "error", value: error.code } : null;
+  skipConfig(issues, { code, source: file, expected, actual, reason: error.message });
+}
+
+/**
+ * Read and parse one config file, recording a file-level issue when it is
+ * unusable. Returns `null` when there is nothing to parse, exactly like a
+ * missing file.
+ */
+function readConfigValue(file: string, issues: ExternalToolIssue[], sources: string[]): unknown {
+  const config = readFileIfPresent(file);
+  if (!config.isFile) {
+    if (config.error) recordConfigFileError(issues, file, config.error);
+    return null;
+  }
+  sources.push(file);
+  if (config.error) {
+    recordConfigFileError(issues, file, config.error);
+    return null;
+  }
+  try {
+    return JSON.parse(config.raw!);
+  } catch (exc) {
+    // V8's message carries a position, never the document; `actual` still
+    // only gets the error class name, because the message format varies by
+    // Node version.
+    const error = exc as Error;
+    skipConfig(issues, {
+      code: "file_unparseable",
+      source: file,
+      expected: "config file parses as JSON",
+      actual: { kind: "error", value: safeIssueIdentifier(error.name) ?? "Error" },
+      reason: error.message,
+    });
+    return null;
   }
 }
 
@@ -91,17 +279,44 @@ function parseServices(
   source: string,
   builtinToolNames: ReadonlySet<string>,
   reservedToolNames: ReadonlySet<string>,
-  warnings: string[],
+  issues: ExternalToolIssue[],
 ): ParsedService[] {
   if (value === null) return [];
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.services)) {
-    warnings.push(`[external-tools] skipped config ${source}: expected {"version":1,"services":[...]}`);
+  if (!isRecord(value)) {
+    skipConfig(issues, {
+      code: "file_not_object",
+      source,
+      expected: "top-level value is a JSON object",
+      actual: typeActual(value),
+      reason: `config must be a JSON object (got ${issueTypeName(value)})`,
+    });
+    return [];
+  }
+  if (value.version !== 1) {
+    const found = describeVersion(value.version);
+    skipConfig(issues, {
+      code: "file_version",
+      source,
+      expected: "version == 1",
+      actual: found.actual,
+      reason: `version must be 1 (got ${found.text})`,
+    });
+    return [];
+  }
+  if (!Array.isArray(value.services)) {
+    skipConfig(issues, {
+      code: "file_services_not_array",
+      source,
+      expected: "services is an array",
+      actual: typeActual(value.services),
+      reason: `services must be an array (got ${issueTypeName(value.services)})`,
+    });
     return [];
   }
   const seenInFile = new Set<string>();
   const parsed: ParsedService[] = [];
   for (const entry of value.services) {
-    const service = parseService(entry, source, builtinToolNames, reservedToolNames, seenInFile, warnings);
+    const service = parseService(entry, source, builtinToolNames, reservedToolNames, seenInFile, issues);
     if (service) parsed.push(service);
   }
   return parsed;
@@ -113,66 +328,148 @@ function parseService(
   builtinToolNames: ReadonlySet<string>,
   reservedToolNames: ReadonlySet<string>,
   seenInFile: Set<string>,
-  warnings: string[],
+  issues: ExternalToolIssue[],
 ): ParsedService | null {
   if (!isRecord(entry)) {
-    warnings.push(`[external-tools] skipped a service in ${source}: entry must be an object`);
+    record(issues, {
+      code: "service_not_object",
+      source,
+      expected: "service entry is an object",
+      actual: typeActual(entry),
+      message: `[external-tools] skipped a service in ${source}: entry must be an object`,
+    });
     return null;
   }
   const name = asString(entry.name);
-  const fail = (reason: string): null => {
-    warn(warnings, name ?? "?", reason);
+  // The service name is only trustworthy (and only safe to carry) once it has
+  // passed its own format check.
+  const knownName = name !== null && SERVICE_NAME_RE.test(name) ? name : null;
+  const fail = (
+    code: string,
+    expected: string,
+    reason: string,
+    actual: ExternalToolIssueActual | null = null,
+  ): null => {
+    skipService(issues, { code, source, service: knownName, shown: name ?? "?", expected, actual, reason });
     return null;
   };
-  if (!name || !SERVICE_NAME_RE.test(name)) return fail("name must match ^[a-z][a-z0-9_-]{0,15}$");
+  if (!name || !SERVICE_NAME_RE.test(name)) {
+    return fail("service_name_invalid", "name matches ^[a-z][a-z0-9_-]{0,15}$", "name must match ^[a-z][a-z0-9_-]{0,15}$");
+  }
   // Reserve the name immediately: an earlier same-name service that later fails
   // validation still shadows this one (fail-closed on ambiguous config).
-  if (seenInFile.has(name)) return fail(`duplicate service name "${name}"`);
+  if (seenInFile.has(name)) {
+    return fail(
+      "service_name_duplicate",
+      "service names are unique within one file",
+      `duplicate service name "${name}"`,
+      { kind: "identifier", value: name },
+    );
+  }
   seenInFile.add(name);
-  if (entry.skill_files !== undefined) return fail("skill_files is reserved for the main slot");
-  if (entry.lifecycle !== undefined) return fail("lifecycle is reserved for the main slot");
+  if (entry.skill_files !== undefined) {
+    return fail(
+      "service_field_reserved",
+      "service entries have no skill_files (main slot only)",
+      "skill_files is reserved for the main slot",
+      { kind: "identifier", value: "skill_files" },
+    );
+  }
+  if (entry.lifecycle !== undefined) {
+    return fail(
+      "service_field_reserved",
+      "service entries have no lifecycle (main slot only)",
+      "lifecycle is reserved for the main slot",
+      { kind: "identifier", value: "lifecycle" },
+    );
+  }
 
   const transport = entry.transport === undefined ? "stdio" : asString(entry.transport);
-  if (transport !== "stdio" && transport !== "http") return fail("transport must be \"stdio\" or \"http\"");
+  if (transport !== "stdio" && transport !== "http") {
+    return fail(
+      "service_transport_invalid",
+      'transport is "stdio" or "http"',
+      'transport must be "stdio" or "http"',
+      typeActual(entry.transport),
+    );
+  }
 
   const timeoutMsRaw = entry.timeout_ms === undefined ? DEFAULT_TOOL_TIMEOUT_MS : entry.timeout_ms;
   if (typeof timeoutMsRaw !== "number" || !Number.isFinite(timeoutMsRaw) || timeoutMsRaw < 1) {
-    return fail("timeout_ms must be a positive number");
+    return fail(
+      "service_timeout_invalid",
+      "timeout_ms is a positive number",
+      "timeout_ms must be a positive number",
+      typeActual(entry.timeout_ms),
+    );
   }
   const timeoutMs = Math.min(Math.round(timeoutMsRaw), MAX_TOOL_TIMEOUT_MS);
 
   const maxBytesRaw = entry.max_response_bytes === undefined ? DEFAULT_MAX_RESPONSE_BYTES : entry.max_response_bytes;
   if (typeof maxBytesRaw !== "number" || !Number.isFinite(maxBytesRaw) || maxBytesRaw < 1024) {
-    return fail("max_response_bytes must be a number >= 1024");
+    return fail(
+      "service_max_response_bytes_invalid",
+      "max_response_bytes is a number >= 1024",
+      "max_response_bytes must be a number >= 1024",
+      typeActual(entry.max_response_bytes),
+    );
   }
   const maxResponseBytes = Math.min(Math.round(maxBytesRaw), MAX_RESPONSE_BYTES_CAP);
 
   const instructions = expandEnvRefs(asString(entry.instructions) ?? "");
   if (instructions.length > MAX_INSTRUCTIONS_CHARS) {
-    return fail(`instructions exceed ${MAX_INSTRUCTIONS_CHARS} chars`);
+    // Length only: the instructions text is never echoed.
+    return fail(
+      "service_instructions_too_long",
+      `instructions <= ${MAX_INSTRUCTIONS_CHARS} chars`,
+      `instructions exceed ${MAX_INSTRUCTIONS_CHARS} chars`,
+      { kind: "length", value: instructions.length, limit: MAX_INSTRUCTIONS_CHARS },
+    );
   }
 
   // Tools
   const rawTools = entry.tools;
-  if (!Array.isArray(rawTools) || rawTools.length === 0) return fail("tools must be a non-empty array");
-  if (rawTools.length > MAX_TOOLS_PER_SLOT) return fail(`more than ${MAX_TOOLS_PER_SLOT} tool declarations`);
+  if (!Array.isArray(rawTools) || rawTools.length === 0) {
+    return fail(
+      "service_tools_invalid",
+      "tools is a non-empty array",
+      "tools must be a non-empty array",
+      typeActual(rawTools),
+    );
+  }
+  if (rawTools.length > MAX_TOOLS_PER_SLOT) {
+    return fail(
+      "service_too_many_tools",
+      `tools.length <= ${MAX_TOOLS_PER_SLOT}`,
+      `more than ${MAX_TOOLS_PER_SLOT} tool declarations`,
+      { kind: "length", value: rawTools.length, limit: MAX_TOOLS_PER_SLOT },
+    );
+  }
   const declarations: HostToolDeclaration[] = [];
   const seenToolNames = new Set<string>();
   for (const rawTool of rawTools) {
-    const tool = parseToolDeclaration(rawTool, name, builtinToolNames, reservedToolNames, seenToolNames, warnings);
+    const tool = parseToolDeclaration(rawTool, name, source, builtinToolNames, reservedToolNames, seenToolNames, issues);
     if (tool) declarations.push(tool);
   }
-  if (declarations.length === 0) return fail("no valid tool declarations");
+  if (declarations.length === 0) {
+    return fail("service_no_valid_tools", "at least one tool declaration is valid", "no valid tool declarations");
+  }
 
   let tool: ExternalTool;
   if (transport === "http") {
     const baseUrlRaw = expandEnvRefs(asString(entry.base_url) ?? "");
     const baseUrl = parseLoopbackBaseUrl(baseUrlRaw);
     if (!baseUrl) {
-      return fail("base_url must be a loopback http(s) URL (127.0.0.1/localhost/[::1])");
+      return fail(
+        "service_base_url_invalid",
+        "base_url is a loopback http(s) URL",
+        "base_url must be a loopback http(s) URL (127.0.0.1/localhost/[::1])",
+      );
     }
     const authEnv = entry.auth_env === undefined ? null : asString(entry.auth_env);
-    if (authEnv !== null && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(authEnv)) return fail("auth_env must be an env var name");
+    if (authEnv !== null && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(authEnv)) {
+      return fail("service_auth_env_invalid", "auth_env matches ^[A-Za-z_][A-Za-z0-9_]*$", "auth_env must be an env var name");
+    }
     tool = new ExternalTool({
       transport: "http",
       serviceName: name,
@@ -188,14 +485,25 @@ function parseService(
     });
   } else {
     const command = expandEnvRefs(asString(entry.command) ?? "");
-    if (!path.isAbsolute(command)) return fail("command must be an absolute path");
+    if (!path.isAbsolute(command)) {
+      return fail(
+        "service_command_invalid",
+        "command is an absolute path",
+        "command must be an absolute path",
+      );
+    }
     const rawArgs = entry.args === undefined ? [] : entry.args;
     if (!Array.isArray(rawArgs) || !rawArgs.every(a => typeof a === "string")) {
-      return fail("args must be an array of strings");
+      return fail("service_args_invalid", "args is an array of strings", "args must be an array of strings", typeActual(rawArgs));
     }
     const rawEnv = entry.env === undefined ? {} : entry.env;
     if (!isRecord(rawEnv) || !Object.entries(rawEnv).every(([k, v]) => typeof k === "string" && typeof v === "string")) {
-      return fail("env must map string names to string values");
+      return fail(
+        "service_env_invalid",
+        "env maps string names to string values",
+        "env must map string names to string values",
+        typeActual(rawEnv),
+      );
     }
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawEnv)) env[k] = expandEnvRefs(v as string);
@@ -213,17 +521,30 @@ function parseService(
   }
 
   const mountRaw = entry.mount === undefined ? { mode: "always" } : entry.mount;
-  if (!isRecord(mountRaw)) return fail("mount must be an object");
+  if (!isRecord(mountRaw)) {
+    return fail("service_mount_invalid", "mount is an object", "mount must be an object", typeActual(mountRaw));
+  }
   const mode = mountRaw.mode === undefined ? "always" : asString(mountRaw.mode);
   const cwdPrefixesRaw = mountRaw.cwd_prefixes === undefined ? [] : mountRaw.cwd_prefixes;
   if (!Array.isArray(cwdPrefixesRaw) || !cwdPrefixesRaw.every(p => typeof p === "string")) {
-    return fail("mount.cwd_prefixes must be an array of strings");
+    return fail(
+      "service_mount_cwd_prefixes_invalid",
+      "mount.cwd_prefixes is an array of strings",
+      "mount.cwd_prefixes must be an array of strings",
+      typeActual(cwdPrefixesRaw),
+    );
   }
   if (mode !== "always" && mode !== "project" && mode !== "*") {
-    return fail("mount.mode must be \"always\", \"project\", or \"*\"");
+    return fail(
+      "service_mount_mode_invalid",
+      'mount.mode is "always", "project", or "*"',
+      'mount.mode must be "always", "project", or "*"',
+      typeActual(mountRaw.mode),
+    );
   }
   return {
     name,
+    source,
     tool,
     mount: { mode: mode === "*" ? "always" : (mode as "always" | "project"), cwdPrefixes: cwdPrefixesRaw as string[] },
   };
@@ -232,32 +553,80 @@ function parseService(
 function parseToolDeclaration(
   rawTool: unknown,
   serviceName: string,
+  source: string,
   builtinToolNames: ReadonlySet<string>,
   reservedToolNames: ReadonlySet<string>,
   seenToolNames: Set<string>,
-  warnings: string[],
+  issues: ExternalToolIssue[],
 ): HostToolDeclaration | null {
-  const drop = (reason: string): null => {
-    warnings.push(`[external-tools] skipped tool in service "${serviceName}": ${reason}`);
+  const drop = (
+    code: string,
+    expected: string,
+    reason: string,
+    actual: ExternalToolIssueActual | null = null,
+    toolName: string | null = null,
+  ): null => {
+    record(issues, {
+      code,
+      source,
+      service: serviceName,
+      // A name that is not a short plain identifier is not carried.
+      tool: toolName !== null ? safeIssueIdentifier(toolName) : null,
+      expected,
+      actual,
+      message: `[external-tools] skipped tool in service "${serviceName}": ${reason}`,
+    });
     return null;
   };
   if (!isRecord(rawTool) || typeof rawTool.name !== "string" || typeof rawTool.description !== "string") {
-    return drop("each tool needs a name and a description");
+    return drop("tool_shape_invalid", "tool has a string name and a description", "each tool needs a name and a description");
   }
-  if (builtinToolNames.has(rawTool.name)) {
-    return drop(`tool name "${rawTool.name}" collides with a builtin tool`);
+  const toolName = rawTool.name;
+  if (builtinToolNames.has(toolName)) {
+    return drop(
+      "tool_name_builtin_collision",
+      "tool name is not a builtin tool name",
+      `tool name "${toolName}" collides with a builtin tool`,
+      null,
+      toolName,
+    );
   }
-  if (reservedToolNames.has(rawTool.name)) {
-    return drop(`tool name "${rawTool.name}" collides with a reserved main-slot tool`);
+  if (reservedToolNames.has(toolName)) {
+    return drop(
+      "tool_name_reserved_collision",
+      "tool name is not a reserved main-slot tool name",
+      `tool name "${toolName}" collides with a reserved main-slot tool`,
+      null,
+      toolName,
+    );
   }
-  if (!new RegExp(`^${serviceName}_[a-z][a-z0-9_]*$`).test(rawTool.name)) {
-    return drop(`tool name "${rawTool.name}" must be prefixed "${serviceName}_"`);
+  if (!new RegExp(`^${serviceName}_[a-z][a-z0-9_]*$`).test(toolName)) {
+    return drop(
+      "tool_name_prefix_mismatch",
+      `tool name is prefixed "${serviceName}_"`,
+      `tool name "${toolName}" must be prefixed "${serviceName}_"`,
+      null,
+      toolName,
+    );
   }
-  if (seenToolNames.has(rawTool.name)) {
-    return drop(`duplicate tool name "${rawTool.name}"`);
+  if (seenToolNames.has(toolName)) {
+    return drop(
+      "tool_name_duplicate",
+      "tool names are unique within one service",
+      `duplicate tool name "${toolName}"`,
+      null,
+      toolName,
+    );
   }
   if (rawTool.description.length > MAX_DESCRIPTION_CHARS) {
-    return drop(`description for "${rawTool.name}" exceeds ${MAX_DESCRIPTION_CHARS} chars`);
+    // Length only: the description text is never echoed.
+    return drop(
+      "tool_description_too_long",
+      `description <= ${MAX_DESCRIPTION_CHARS} chars`,
+      `description for "${toolName}" exceeds ${MAX_DESCRIPTION_CHARS} chars`,
+      { kind: "length", value: rawTool.description.length, limit: MAX_DESCRIPTION_CHARS },
+      toolName,
+    );
   }
   const parameters = rawTool.parameters;
   if (
@@ -265,11 +634,17 @@ function parseToolDeclaration(
     parameters.type !== "object" ||
     !isRecord(parameters.properties)
   ) {
-    return drop(`tool "${rawTool.name}" needs an object parameter schema with properties`);
+    return drop(
+      "tool_parameters_invalid",
+      "parameters is an object schema with properties",
+      `tool "${toolName}" needs an object parameter schema with properties`,
+      null,
+      toolName,
+    );
   }
-  seenToolNames.add(rawTool.name);
+  seenToolNames.add(toolName);
   return {
-    name: rawTool.name,
+    name: toolName,
     description: rawTool.description,
     parameters: {
       ...(parameters as unknown as ToolParametersSchema),
@@ -310,7 +685,7 @@ function matchesWorkspace(mount: { mode: string; cwdPrefixes: readonly string[] 
 function discoverAncestorConfigPaths(
   workspaceRoot: string,
   userConfigPath: string | null,
-  warnings: string[],
+  issues: ExternalToolIssue[],
 ): string[] {
   let current: string;
   try {
@@ -336,9 +711,13 @@ function discoverAncestorConfigPaths(
   let depth = 0;
   while (true) {
     if (++depth > MAX_ANCESTOR_DEPTH) {
-      warnings.push(
-        `[external-tools] ancestor discovery stopped after ${MAX_ANCESTOR_DEPTH} levels at ${current}`,
-      );
+      record(issues, {
+        kind: "note",
+        code: "ancestor_depth_cap",
+        source: "",
+        expected: `workspace is fewer than ${MAX_ANCESTOR_DEPTH} levels below the filesystem root`,
+        message: `[external-tools] ancestor discovery stopped after ${MAX_ANCESTOR_DEPTH} levels at ${current}`,
+      });
       break;
     }
     const candidate = path.join(current, ".rind", EXTERNAL_TOOLS_CONFIG_FILENAME);
@@ -383,27 +762,13 @@ export function loadExternalToolConfigSlots(options: {
   builtinToolNames: ReadonlySet<string>;
   reservedToolNames?: ReadonlySet<string>;
 }): LoadedExternalToolConfig {
-  const warnings: string[] = [];
-  const userConfig = options.userConfigPath
-    ? readFileIfPresent(options.userConfigPath)
-    : { present: false as const, raw: null, error: null };
-  let userValue: unknown = null;
-  if (userConfig.error) {
-    warnings.push(`[external-tools] skipped config ${options.userConfigPath}: ${userConfig.error}`);
-  } else if (userConfig.present) {
-    try {
-      userValue = JSON.parse(userConfig.raw!);
-    } catch (exc) {
-      warnings.push(`[external-tools] skipped config ${options.userConfigPath}: ${(exc as Error).message}`);
-    }
-  }
-  const userServices = parseServices(
-    userValue,
-    options.userConfigPath ?? "",
-    options.builtinToolNames,
-    options.reservedToolNames ?? new Set<string>(),
-    warnings,
-  );
+  const issues: ExternalToolIssue[] = [];
+  const sources: string[] = [];
+  const reservedToolNames = options.reservedToolNames ?? new Set<string>();
+  const userValue = options.userConfigPath
+    ? readConfigValue(options.userConfigPath, issues, sources)
+    : null;
+  const userServices = parseServices(userValue, options.userConfigPath ?? "", options.builtinToolNames, reservedToolNames, issues);
 
   // Merge layers outer -> inner with innermost-wins whole-slot replacement:
   // user config, then every ancestor .rind/external-tools.json from the
@@ -417,33 +782,30 @@ export function loadExternalToolConfigSlots(options: {
         ? options.workspaceRoot !== null && matchesWorkspace(service.mount, options.workspaceRoot)
         : true;
     if (mounted) byName.set(service.name, service);
-    else warnings.push(`[external-tools] service "${service.name}" not mounted: workspace does not match mount.cwd_prefixes`);
+    else {
+      record(issues, {
+        kind: "note",
+        code: "service_not_mounted",
+        source: service.source,
+        service: service.name,
+        expected: "workspace matches one of mount.cwd_prefixes",
+        message: `[external-tools] service "${service.name}" not mounted: workspace does not match mount.cwd_prefixes`,
+      });
+    }
   };
   for (const service of userServices) {
     mountOrWarn(service);
   }
 
   if (options.workspaceRoot !== null) {
-    for (const layerPath of discoverAncestorConfigPaths(options.workspaceRoot, options.userConfigPath, warnings)) {
-      const layerConfig = readFileIfPresent(layerPath);
-      let layerValue: unknown = null;
-      if (layerConfig.error) {
-        warnings.push(`[external-tools] skipped config ${layerPath}: ${layerConfig.error}`);
-        continue;
-      }
-      if (!layerConfig.present) continue;
-      try {
-        layerValue = JSON.parse(layerConfig.raw!);
-      } catch (exc) {
-        warnings.push(`[external-tools] skipped config ${layerPath}: ${(exc as Error).message}`);
-        continue;
-      }
+    for (const layerPath of discoverAncestorConfigPaths(options.workspaceRoot, options.userConfigPath, issues)) {
+      const layerValue = readConfigValue(layerPath, issues, sources);
       const layerServices = parseServices(
         layerValue,
         layerPath,
         options.builtinToolNames,
-        options.reservedToolNames ?? new Set<string>(),
-        warnings,
+        reservedToolNames,
+        issues,
       );
       for (const service of layerServices) {
         mountOrWarn(service);
@@ -458,19 +820,38 @@ export function loadExternalToolConfigSlots(options: {
   const claimed = new Set<string>();
   for (const service of byName.values()) {
     if (slots.length >= MAX_SLOTS) {
-      warn(warnings, service.name, `more than ${MAX_SLOTS} mounted slots`);
+      skipService(issues, {
+        code: "slot_limit_exceeded",
+        source: service.source,
+        service: service.name,
+        expected: `mounted slots <= ${MAX_SLOTS}`,
+        reason: `more than ${MAX_SLOTS} mounted slots`,
+      });
       continue;
     }
     const kept = service.tool.tools.filter(declaration => {
       if (claimed.has(declaration.name)) {
-        warnings.push(`[external-tools] skipped tool "${declaration.name}" in service "${service.name}": duplicate tool name`);
+        record(issues, {
+          code: "tool_name_duplicate_global",
+          source: service.source,
+          service: service.name,
+          tool: safeIssueIdentifier(declaration.name),
+          expected: "tool names are unique across mounted slots",
+          message: `[external-tools] skipped tool "${declaration.name}" in service "${service.name}": duplicate tool name`,
+        });
         return false;
       }
       claimed.add(declaration.name);
       return true;
     });
     if (kept.length === 0) {
-      warn(warnings, service.name, "no unique tool declarations left after dedup");
+      skipService(issues, {
+        code: "service_no_unique_tools",
+        source: service.source,
+        service: service.name,
+        expected: "a service keeps at least one uniquely named tool",
+        reason: "no unique tool declarations left after dedup",
+      });
       continue;
     }
     if (kept.length !== service.tool.tools.length) {
@@ -479,5 +860,13 @@ export function loadExternalToolConfigSlots(options: {
     }
     slots.push(service.tool);
   }
-  return { slots, warnings };
+  const rejected = issues.filter(issue => issue.kind === "rejected");
+  return {
+    slots,
+    warnings: issues.map(issue => issue.message),
+    issues,
+    rejected,
+    notes: issues.filter(issue => issue.kind === "note"),
+    sources,
+  };
 }
