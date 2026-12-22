@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   AgentRuntime,
   CompactionService,
@@ -28,6 +28,7 @@ import {
   publishExternalToolWarnings,
   sameExternalToolRejections,
 } from "../dist/index.js";
+import { EXTERNAL_TOOLS_RECHECK_TIMEOUT_MS } from "../dist/infrastructure/external-tool-config-watch.js";
 
 function mkTmp(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rind-ext-notice-"));
@@ -178,6 +179,62 @@ test("watch: a hung stat times out and leaves the baseline alone", async () => {
   assert.deepEqual(await watch.check(), { rejected: null });
   assert.ok(Date.now() - started < 2000, "the turn is not held by the mount");
   assert.equal(reloads, 0);
+});
+
+test("watch: the timeout is let go once stat has answered, so a finished check holds no process up", { timeout: 30_000 }, async t => {
+  // Observed in a child process, where "holds nothing up" is seen rather than inferred: the child
+  // ends when its event loop drains, and nothing else is on it. A timeout that outlives the check
+  // keeps the child alive until it fires, two seconds after stat has already answered.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rind-notice-timer-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const watchModule = new URL("../dist/infrastructure/external-tool-config-watch.js", import.meta.url).href;
+  const script = path.join(dir, "check.mjs");
+  fs.writeFileSync(
+    script,
+    [
+      `import { createExternalToolConfigWatch } from ${JSON.stringify(watchModule)};`,
+      "const watch = createExternalToolConfigWatch({",
+      '  sourceStamps: { "/not/a/real/external-tools.json": { mtimeMs: 1, ctimeMs: 1, size: 1 } },',
+      '  stat: process.argv[2] === "hung" ? () => new Promise(() => {}) : undefined,',
+      '  reload: () => { throw new Error("nothing is behind these stamps"); },',
+      "});",
+      "const result = await watch.check();",
+      'const timeouts = process.getActiveResourcesInfo().filter(name => name === "Timeout").length;',
+      'process.stdout.write(JSON.stringify({ rejected: result.rejected, timeouts }) + "\\n");',
+      "// No process.exit: the child ends when its event loop has nothing left.",
+    ].join("\n") + "\n",
+  );
+  const run = async mode => {
+    const child = spawn(process.execPath, [script, mode], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let answeredAt;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+      answeredAt ??= Date.now();
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", chunk => (stderr += chunk));
+    const startedAt = Date.now();
+    const exit = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (code, signal) => resolve({ code, signal, at: Date.now() }));
+    });
+    assert.deepEqual({ code: exit.code, signal: exit.signal, stderr }, { code: 0, signal: null, stderr: "" }, mode);
+    assert.ok(answeredAt !== undefined, `${mode}: the child reports before it ends`);
+    return { report: JSON.parse(stdout), lingered: exit.at - answeredAt, took: exit.at - startedAt };
+  };
+
+  // stat answers at once (ENOENT, which counts as a change): nothing is left on the loop afterwards.
+  const quick = await run("quick");
+  assert.deepEqual(quick.report, { rejected: null, timeouts: 0 }, "no timeout outlives a check that stat answered");
+  assert.ok(quick.lingered < EXTERNAL_TOOLS_RECHECK_TIMEOUT_MS / 2, `the child ends at once, not when the timeout fires (${quick.lingered} ms)`);
+
+  // stat never answers: that same timeout is what ends the check, with nothing else keeping the loop alive.
+  const hung = await run("hung");
+  assert.deepEqual(hung.report, { rejected: null, timeouts: 0 }, "cut off by the timeout");
+  assert.ok(hung.took >= EXTERNAL_TOOLS_RECHECK_TIMEOUT_MS - 100, "and not before it");
 });
 
 test("watch: a stat error counts as a change, a throwing reload reports null", async () => {

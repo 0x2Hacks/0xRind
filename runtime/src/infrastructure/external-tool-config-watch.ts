@@ -61,17 +61,22 @@ export function createExternalToolConfigWatch(options: ExternalToolConfigWatchOp
       const files = Object.keys(stamps);
       if (files.length === 0) return { rejected: null };
       let results: PromiseSettledResult<fs.Stats>[] | typeof TIMED_OUT;
+      let timer: NodeJS.Timeout | undefined;
       try {
         results = await Promise.race([
           Promise.allSettled(files.map(file => stat(file))),
           new Promise<typeof TIMED_OUT>(resolve => {
             // Deliberately not unref'd: the timeout must fire even when this
             // timer is the only thing keeping the event loop alive.
-            setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+            timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
           }),
         ]);
       } catch {
         return { rejected: null };
+      } finally {
+        // Whichever way the race ends, the timer has done its job: a check that
+        // stat answered must not keep the process (or a test) up until it fires.
+        clearTimeout(timer);
       }
       if (results === TIMED_OUT) return { rejected: null };
       // A file that vanished is a change too: its rejections should go away.
