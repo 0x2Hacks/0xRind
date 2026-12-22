@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ExternalTool, HostToolDeclaration, parseLoopbackBaseUrl } from "./tools/control-tools.js";
+import { BUILTIN_TOOL_NAMES, ExternalTool, HostToolDeclaration, parseLoopbackBaseUrl } from "./tools/control-tools.js";
 import type { ToolParametersSchema } from "./tools/registry.js";
+import { resolveRindHome } from "./paths.js";
 import { issueTypeName, safeIssueIdentifier } from "../domain/external-tools.js";
 import type {
   ExternalToolIssue,
@@ -890,5 +891,150 @@ export function loadExternalToolConfigSlots(options: {
     notes: issues.filter(issue => issue.kind === "note"),
     sources,
     sourceStamps,
+  };
+}
+
+/**
+ * Names a config tool must never collide with: the builtin catalog plus the
+ * main slot's declarations (e.g. the agent-management bridge's
+ * `agent_management`). The one rule for sessions and `rind external-tools
+ * check`, so the two cannot disagree about a config.
+ */
+export function reservedExternalToolNames(mainSlotTools?: readonly string[] | null): ReadonlySet<string> {
+  const reserved = new Set<string>(BUILTIN_TOOL_NAMES);
+  for (const name of mainSlotTools ?? []) reserved.add(name);
+  return reserved;
+}
+
+/** Where a session reads its user-level config when no other path is given. */
+export function defaultExternalToolConfigPath(rindHome: string = resolveRindHome()): string {
+  return path.join(rindHome, EXTERNAL_TOOLS_CONFIG_FILENAME);
+}
+
+export interface ExternalToolConfigCheckInput {
+  /**
+   * Check the way a session in this directory loads its config: the user
+   * config plus every `.rind/external-tools.json` from here up to the
+   * filesystem root. Defaults to the current directory.
+   */
+  workspaceRoot?: string | null;
+  /**
+   * Check only these files. Each is loaded on its own and nothing else is
+   * read: no user config, no ancestor directories. `mount.cwd_prefixes` has
+   * no workspace to match, so a directory-gated service is a note.
+   */
+  files?: readonly string[];
+  /** The user-level config a session would read; defaults to the session default. */
+  userConfigPath?: string | null;
+  /**
+   * Tool names of the main slot a session here would have, e.g.
+   * `["agent_management"]` for a session started with the management bridge.
+   */
+  mainSlotTools?: readonly string[] | null;
+}
+
+export interface ExternalToolConfigCheckResult {
+  /** Nothing rejected and nothing failed to be checked. */
+  ok: boolean;
+  /**
+   * True when an input file could not be checked at all (missing, not a
+   * regular file, unreadable): the command's exit code 2. Never a verdict on
+   * any config.
+   */
+  failed: boolean;
+  issues: ExternalToolIssue[];
+  rejected: ExternalToolIssue[];
+  notes: ExternalToolIssue[];
+  /** Services a session in `workspaceRoot` would mount, in mount order (directory mode). */
+  mounted: string[];
+  sources: string[];
+  /** Input files that could not be checked, with an `ENOENT`-style reason. */
+  failures: Array<{ path: string; error: string }>;
+  workspaceRoot: string | null;
+  userConfigPath: string | null;
+  files: readonly string[] | null;
+}
+
+/**
+ * Why a file named with `--file` could not be checked at all, or `null` when
+ * its contents were read (whatever the verdict on them). Reading it is the
+ * loader's job: this only reads the loader's own file-level outcome.
+ */
+function uncheckedFileError(issues: readonly ExternalToolIssue[], file: string): string | null {
+  for (const issue of issues) {
+    if (issue.source !== file) continue;
+    if (issue.code === "file_unreadable") return issue.actual?.kind === "error" ? issue.actual.value : "unreadable";
+    if (issue.code === "file_not_regular") return "not a regular file";
+  }
+  return null;
+}
+
+/** `ENOENT`-style reason a path the loader found nothing at cannot be stated. */
+function statFileError(file: string): string {
+  try {
+    fs.statSync(file);
+    return "not a regular file";
+  } catch (exc) {
+    const error = exc as NodeJS.ErrnoException;
+    return safeIssueIdentifier(error.code) ?? safeIssueIdentifier(error.name) ?? "unreadable";
+  }
+}
+
+/**
+ * Validate external tool config without starting anything: reads the same
+ * files, through the same loader and the same reserved-name rule as a
+ * session, and writes nothing. Used by `rind external-tools check`.
+ */
+export function checkExternalToolConfig(input: ExternalToolConfigCheckInput = {}): ExternalToolConfigCheckResult {
+  const rule = { builtinToolNames: BUILTIN_TOOL_NAMES, reservedToolNames: reservedExternalToolNames(input.mainSlotTools) };
+  if (input.files && input.files.length > 0) {
+    const issues: ExternalToolIssue[] = [];
+    const mounted: string[] = [];
+    const sources: string[] = [];
+    const failures: Array<{ path: string; error: string }> = [];
+    for (const file of input.files) {
+      const loaded = loadExternalToolConfigSlots({ ...rule, userConfigPath: file, workspaceRoot: null });
+      // A file that cannot be read is not a verdict on any config: it is an
+      // input that could not be checked. For a session a missing path simply
+      // means "no config here"; named on the command line, it is an error.
+      const unchecked = uncheckedFileError(loaded.issues, file) ?? (loaded.sources.includes(file) ? null : statFileError(file));
+      if (unchecked !== null) {
+        failures.push({ path: file, error: unchecked });
+        continue;
+      }
+      issues.push(...loaded.issues);
+      sources.push(...loaded.sources);
+      mounted.push(...loaded.slots.map(slot => slot.serviceName));
+    }
+    const rejected = issues.filter(issue => issue.kind === "rejected");
+    return {
+      ok: rejected.length === 0 && failures.length === 0,
+      failed: failures.length > 0,
+      issues,
+      rejected,
+      notes: issues.filter(issue => issue.kind === "note"),
+      mounted,
+      sources,
+      failures,
+      workspaceRoot: null,
+      userConfigPath: null,
+      files: input.files,
+    };
+  }
+  const workspaceRoot = input.workspaceRoot ?? process.cwd();
+  const userConfigPath = input.userConfigPath === undefined ? defaultExternalToolConfigPath() : input.userConfigPath;
+  const loaded = loadExternalToolConfigSlots({ ...rule, userConfigPath, workspaceRoot });
+  return {
+    ok: loaded.rejected.length === 0,
+    failed: false,
+    issues: loaded.issues,
+    rejected: loaded.rejected,
+    notes: loaded.notes,
+    mounted: loaded.slots.map(slot => slot.serviceName),
+    sources: loaded.sources,
+    failures: [],
+    workspaceRoot,
+    userConfigPath,
+    files: null,
   };
 }

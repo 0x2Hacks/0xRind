@@ -9,7 +9,10 @@ import {
   DefaultToolRegistry,
   ExternalTool,
   ToolSpec,
+  checkExternalToolConfig,
+  defaultExternalToolConfigPath,
   loadExternalToolConfigSlots,
+  reservedExternalToolNames,
 } from "../dist/index.js";
 
 function mkWorkspace(t) {
@@ -1368,4 +1371,141 @@ test("issues: stderr keeps printing an invalid service name; the structured fiel
   assert.equal(issue.code, "service_name_invalid");
   assert.equal(issue.service, null);
   assert.equal(issue.message, '[external-tools] skipped service "Bad Name": name must match ^[a-z][a-z0-9_-]{0,15}$');
+});
+
+// ===== `rind external-tools check`: the runtime-side check =====
+
+const sessionRule = () => ({ builtinToolNames: BUILTIN_TOOL_NAMES, reservedToolNames: reservedExternalToolNames(null) });
+
+test("check: a directory reports what a session there loads, issue for issue", t => {
+  const root = mkWorkspace(t);
+  const team = path.join(root, "Team");
+  const seat = path.join(team, "agents", "seat");
+  fs.mkdirSync(seat, { recursive: true });
+  const userConfigPath = writeConfig(t, root, "user.json", {
+    version: 1,
+    services: [stdioService({ name: "user", tools: [toolDecl("user", "ping")] })],
+  });
+  const teamConfig = writeLayer(path.join(team, ".rind"), [
+    stdioService({ tools: [{ ...toolDecl("alpha", "ping"), description: "y".repeat(600) }] }),
+    stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: ["/definitely/elsewhere"] } }),
+  ]);
+  const result = checkExternalToolConfig({ workspaceRoot: seat, userConfigPath });
+  const session = loadExternalToolConfigSlots({ userConfigPath, workspaceRoot: seat, ...sessionRule() });
+  assert.equal(result.ok, false, "something is rejected");
+  assert.equal(result.failed, false, "nothing was unreadable");
+  assert.deepEqual(result.issues, session.issues, "the same list, in the same order, as the session's loader");
+  assert.deepEqual(result.rejected, session.rejected);
+  assert.deepEqual(result.notes, session.notes);
+  assert.deepEqual(result.mounted, session.slots.map(slot => slot.serviceName), ["user"]);
+  assert.deepEqual(result.sources, session.sources, [userConfigPath, teamConfig]);
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.workspaceRoot, seat);
+  assert.equal(result.userConfigPath, userConfigPath);
+  assert.equal(result.files, null);
+  assert.deepEqual([result.rejected[0].code, result.rejected[0].actual], ["tool_description_too_long", { kind: "length", value: 600, limit: 500 }]);
+  assert.deepEqual([result.notes[0].code, result.notes[0].service], ["service_not_mounted", "gated"]);
+
+  // healthy: ok, and the gate matching the workspace mounts instead of noting
+  writeLayer(path.join(team, ".rind"), [stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: [team] } })]);
+  const healthy = checkExternalToolConfig({ workspaceRoot: seat, userConfigPath: null });
+  assert.equal(healthy.ok, true);
+  assert.deepEqual(healthy.mounted, ["gated"]);
+  assert.deepEqual([healthy.rejected, healthy.notes, healthy.sources], [[], [], [teamConfig]]);
+});
+
+test("check: the user config path defaults to the session's own default", t => {
+  const root = mkWorkspace(t);
+  assert.equal(defaultExternalToolConfigPath(path.join(root, "home")), path.join(root, "home", "external-tools.json"));
+  const broken = writeConfig(t, root, "home/external-tools.json", { version: 2, services: [] });
+  const result = checkExternalToolConfig({ workspaceRoot: root, userConfigPath: defaultExternalToolConfigPath(path.join(root, "home")) });
+  assert.deepEqual(result.sources, [broken]);
+  assert.equal(result.rejected[0].code, "file_version");
+});
+
+test("check: --file mode reads exactly the named files, with no workspace and no user config", t => {
+  const root = mkWorkspace(t);
+  const good = writeConfig(t, root, "good.json", {
+    version: 1,
+    services: [stdioService({ name: "gated", mount: { mode: "always", cwd_prefixes: [root] } })],
+  });
+  const bad = writeConfig(t, root, "bad.json", { version: 5, services: [] });
+  const missing = path.join(root, "missing.json");
+  const result = checkExternalToolConfig({ files: [good, bad, missing], workspaceRoot: root, userConfigPath: good });
+  assert.deepEqual(result.sources, [good, bad], "the named files, in order");
+  assert.deepEqual(result.rejected.map(issue => issue.source), [bad]);
+  assert.deepEqual([result.rejected[0].code, result.rejected[0].actual], ["file_version", { kind: "version", value: 5 }]);
+  // The gate would match `root` in directory mode; with no workspace it is a note.
+  assert.deepEqual([result.notes[0].code, result.notes[0].service], ["service_not_mounted", "gated"]);
+  assert.deepEqual(result.mounted, []);
+  assert.deepEqual(result.failures, [{ path: missing, error: "ENOENT" }]);
+  assert.equal(result.ok, false);
+  assert.equal(result.failed, true);
+  assert.equal(result.workspaceRoot, null, "the workspace and the user config are ignored in --file mode");
+  assert.equal(result.userConfigPath, null);
+  assert.deepEqual(result.files, [good, bad, missing]);
+
+  // relative paths are reported as given, like the loader does
+  const cwd = process.cwd();
+  try {
+    process.chdir(root);
+    const relative = checkExternalToolConfig({ files: ["good.json"] });
+    assert.equal(relative.ok, true);
+    assert.deepEqual(relative.sources, ["good.json"]);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test("check: reserved main-slot names are enforced only when the caller names them; builtin names always", t => {
+  const root = mkWorkspace(t);
+  // "agent_management" is a legal tool name for service "agent".
+  const bridge = writeConfig(t, root, "bridge.json", {
+    version: 1,
+    services: [
+      stdioService({ name: "agent", tools: [{ name: "agent_management", description: "bridge", parameters: { type: "object", properties: {} } }] }),
+    ],
+  });
+  const plain = checkExternalToolConfig({ files: [bridge] });
+  assert.equal(plain.ok, true);
+  assert.deepEqual(plain.mounted, ["agent"]);
+  const withBridge = checkExternalToolConfig({ files: [bridge], mainSlotTools: ["agent_management"] });
+  assert.equal(withBridge.ok, false);
+  assert.deepEqual([withBridge.rejected[0].code, withBridge.rejected[0].tool], ["tool_name_reserved_collision", "agent_management"]);
+  assert.deepEqual(reservedExternalToolNames(["agent_management"]), new Set([...BUILTIN_TOOL_NAMES, "agent_management"]));
+
+  const builtin = writeConfig(t, root, "builtin.json", {
+    version: 1,
+    services: [stdioService({ name: "alpha", tools: [{ name: "bash", description: "x", parameters: { type: "object", properties: {} } }] })],
+  });
+  assert.equal(checkExternalToolConfig({ files: [builtin] }).rejected[0].code, "tool_name_builtin_collision");
+});
+
+test("check: a file that cannot be read is a failure to check; one that is read but refused is a rejection", t => {
+  const root = mkWorkspace(t);
+  const directory = path.join(root, "directory.json");
+  fs.mkdirSync(directory);
+  const locked = writeConfig(t, root, "locked.json", { version: 1, services: [stdioService()] });
+  fs.chmodSync(locked, 0o000);
+  let result;
+  try {
+    result = checkExternalToolConfig({ files: [directory, locked, path.join(root, "nowhere.json")] });
+  } finally {
+    fs.chmodSync(locked, 0o600);
+  }
+  assert.equal(result.ok, false);
+  assert.equal(result.failed, true);
+  assert.deepEqual(result.failures, [
+    { path: directory, error: "not a regular file" },
+    { path: locked, error: "EACCES" },
+    { path: path.join(root, "nowhere.json"), error: "ENOENT" },
+  ]);
+  assert.deepEqual([result.issues, result.rejected, result.notes, result.sources, result.mounted], [[], [], [], [], []]);
+
+  // Readable, so a verdict: a world-writable file is a rejected config, not a failure to check
+  const open = writeConfig(t, root, "open.json", { version: 1, services: [stdioService()] });
+  fs.chmodSync(open, 0o666);
+  const refused = checkExternalToolConfig({ files: [open] });
+  assert.equal(refused.failed, false);
+  assert.deepEqual([refused.rejected[0].code, refused.sources], ["file_world_writable", [open]]);
 });

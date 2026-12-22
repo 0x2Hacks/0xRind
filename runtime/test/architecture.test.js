@@ -317,6 +317,78 @@ test("pure-JS CLI package parses without syntax errors", () => {
   assert.deepEqual(syntaxErrors, [], `JS syntax errors:\n${syntaxErrors.join("\n")}`);
 });
 
+test("the CLI reaches runtime/dist through an explicit whitelist: client, protocol, remote, and index.js from one command", () => {
+  // What a `rind` process may load from runtime/dist:
+  //  - client/, protocol/, remote/: the light modules the commands share.
+  //  - index.js: the whole runtime module graph (servers, stores, the
+  //    session runner). Only `external-tools check` may reach it, only
+  //    through a dynamic import inside the command function, so that no other
+  //    command pays for loading it. Its path is built at run time, so the
+  //    reference is pinned three ways: import specifiers, the path string,
+  //    and the position of the import() call in the syntax tree.
+  const lightDirs = ["client", "protocol", "remote"];
+  const fullEntry = { module: "index.js", file: "frontend-cli/lib/external-tools-commands.js" };
+  const cliDirs = [
+    path.join(PROJECT_ROOT, "frontend-cli", "bin"),
+    path.join(PROJECT_ROOT, "frontend-cli", "lib"),
+    path.join(PROJECT_ROOT, "frontend-cli", "scripts"),
+  ];
+  const escapeRe = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const violations = [];
+  const fullEntryFiles = new Set();
+  for (const dir of cliDirs) {
+    for (const file of walkFiles(dir, f => /\.(?:m?js)$/.test(f))) {
+      const rel = relPosix(PROJECT_ROOT, file);
+      const source = fs.readFileSync(file, "utf8");
+      for (const spec of parseModuleSpecifiers(source)) {
+        const at = spec.indexOf("/runtime/dist/");
+        if (at < 0) continue;
+        const module = spec.slice(at + "/runtime/dist/".length);
+        if (module === fullEntry.module) {
+          fullEntryFiles.add(rel);
+          const dynamicRe = new RegExp(`\\bimport\\s*\\(\\s*["']${escapeRe(spec)}["']\\s*\\)`);
+          if (!dynamicRe.test(source)) violations.push(`${rel}: runtime/dist/${module} must be a dynamic import`);
+          continue;
+        }
+        if (!lightDirs.some(name => module.startsWith(`${name}/`)) || !module.endsWith(".js")) {
+          violations.push(`${rel}: runtime/dist/${module} is outside ${[...lightDirs, fullEntry.module].join(", ")}`);
+        }
+      }
+      // Path strings: the entry point is named by exactly one file.
+      if (new RegExp(`runtime/dist/${escapeRe(fullEntry.module)}(?![\\w.])`).test(source)) fullEntryFiles.add(rel);
+    }
+  }
+  assert.deepEqual(violations, [], `CLI → runtime/dist references outside the whitelist:\n${violations.join("\n")}`);
+  assert.deepEqual([...fullEntryFiles], [fullEntry.file], "runtime/dist/index.js may be named by exactly one CLI file");
+
+  // The dynamic import is inside the command function, never at module top
+  // level: a top-level `await import()` would load the runtime for every command.
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, fullEntry.file), "utf8");
+  const parsed = ts.createSourceFile(fullEntry.file, source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const isFunctionLike = node =>
+    ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
+  let topLevel = 0;
+  let nested = 0;
+  (function visit(node) {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      let ancestor = node.parent;
+      let insideFunction = false;
+      while (ancestor) {
+        if (isFunctionLike(ancestor)) {
+          insideFunction = true;
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      if (insideFunction) nested += 1;
+      else topLevel += 1;
+    }
+    ts.forEachChild(node, visit);
+  })(parsed);
+  assert.equal(topLevel, 0, `${fullEntry.file} has a top-level import()`);
+  assert.equal(nested, 1, `${fullEntry.file} is expected to import the runtime exactly once, inside a function`);
+});
+
 test("RIND.md context injects user before project, skips missing levels, truncates UTF-8 cleanly, and uses cwd", async t => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "rind-docs-contract-"));
   const userHome = path.join(tmp, "home");

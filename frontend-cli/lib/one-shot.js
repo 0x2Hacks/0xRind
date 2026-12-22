@@ -11,6 +11,7 @@ import { sendHelp } from "./send.js";
 import { configHelp } from "./config-command.js";
 import { updateHelp } from "./update.js";
 import { prepareManagement, observeRuntime } from "./agents-session.js";
+import { externalToolsHelp } from "./external-tools-commands.js";
 
 export const oneShotHelp = [
   "Usage: rind run --prompt <text> [--dir <absolute-path>] [--session <id>]",
@@ -56,6 +57,8 @@ export const cliHelp = [
   configHelp,
   "",
   gatewayHelp,
+  "",
+  externalToolsHelp,
   "",
   tourHelp,
   "",

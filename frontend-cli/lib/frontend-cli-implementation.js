@@ -95,6 +95,17 @@ if (cliArgs[0] === "agents") {
   return;
 }
 
+if (cliArgs[0] === "external-tools") {
+  const { externalToolsHelp, runExternalToolsCommand } = await import("./external-tools-commands.js");
+  if (cliArgs.some((arg) => arg === "--help" || arg === "-h")) {
+    process.stdout.write(`${externalToolsHelp}\n`);
+    return;
+  }
+  try { process.exitCode = await runExternalToolsCommand(cliArgs.slice(1), managementLaunch); }
+  catch (error) { process.stderr.write(error.message + "\n"); process.exitCode = 2; }
+  return;
+}
+
 if (cliArgs[0] === "update") {
   if (cliArgs.some((arg) => arg === "--help" || arg === "-h")) {
     process.stdout.write(`${updateHelp}\n`);

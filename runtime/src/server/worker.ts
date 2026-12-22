@@ -26,7 +26,7 @@ import {
 } from "../infrastructure/persistence/usage-ledger.js";
 import { installSystemSkills } from "../infrastructure/skills.js";
 import { ExternalTool } from "../infrastructure/tools/control-tools.js";
-import { EXTERNAL_TOOLS_CONFIG_FILENAME } from "../infrastructure/external-tool-config.js";
+import { defaultExternalToolConfigPath } from "../infrastructure/external-tool-config.js";
 import { ShellTools } from "../infrastructure/tools/shell-tools.js";
 import { WebSessions } from "../infrastructure/tools/web-tools.js";
 import { ExecutionCoordinator } from "./execution.js";
@@ -232,7 +232,7 @@ export class RuntimeWorker {
     this.workspaceRoot = validateWorkspaceRoot(options.workspaceRoot);
     this.userExternalToolConfigPath = options.externalToolConfigPath
       ? options.externalToolConfigPath
-      : path.join(resolveRindHome(), EXTERNAL_TOOLS_CONFIG_FILENAME);
+      : defaultExternalToolConfigPath();
     this.sessionId = options.sessionId ?? null;
     this.resumeLatest = options.resumeLatest ?? false;
     const toolOutputStore = new ToolOutputStore(options.sessionDir ?? null);

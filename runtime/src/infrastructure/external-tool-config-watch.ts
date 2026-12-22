@@ -29,7 +29,7 @@ export interface ExternalToolConfigWatchOptions {
   stat?: (file: string) => Promise<fs.Stats>;
 }
 
-export interface ExternalToolConfigCheck {
+export interface ExternalToolRecheck {
   /**
    * The rejected list after a reload. `null` when nothing changed or the
    * check could not tell (timeout, stat or reload failure): keep the notice.
@@ -38,7 +38,7 @@ export interface ExternalToolConfigCheck {
 }
 
 export interface ExternalToolConfigWatch {
-  check(): Promise<ExternalToolConfigCheck>;
+  check(): Promise<ExternalToolRecheck>;
 }
 
 function sameStamp(stats: fs.Stats, stamp: ExternalToolSourceStamp | undefined): boolean {
@@ -57,7 +57,7 @@ export function createExternalToolConfigWatch(options: ExternalToolConfigWatchOp
   const timeoutMs = options.timeoutMs ?? EXTERNAL_TOOLS_RECHECK_TIMEOUT_MS;
   let stamps: Readonly<Record<string, ExternalToolSourceStamp>> = { ...options.sourceStamps };
   return {
-    async check(): Promise<ExternalToolConfigCheck> {
+    async check(): Promise<ExternalToolRecheck> {
       const files = Object.keys(stamps);
       if (files.length === 0) return { rejected: null };
       let results: PromiseSettledResult<fs.Stats>[] | typeof TIMED_OUT;

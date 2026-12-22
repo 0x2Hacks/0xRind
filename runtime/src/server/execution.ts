@@ -29,6 +29,7 @@ import { validateSessionId, validateWorkspaceRoot } from "../infrastructure/path
 import {
   type LoadedExternalToolConfig,
   loadExternalToolConfigSlots,
+  reservedExternalToolNames,
 } from "../infrastructure/external-tool-config.js";
 import { createExternalToolConfigWatch } from "../infrastructure/external-tool-config-watch.js";
 import { publishExternalToolWarnings } from "../infrastructure/external-tool-warnings.js";
@@ -206,16 +207,13 @@ export class ExecutionCoordinator {
   private loadExtraToolSlots(workspaceRoot: string, mainSlot?: ExternalTool | null): LoadedExternalToolConfig | null {
     if (!this.externalToolConfigPath) return null;
     // The registry throws on duplicate names, so the main slot's declarations
-    // (e.g. the agent-management bridge's "agent_management") join the builtin
-    // names as reserved: a config tool colliding with them is dropped with a
-    // warning instead of breaking session startup.
-    const reserved = new Set<string>(BUILTIN_TOOL_NAMES);
-    for (const declaration of mainSlot?.tools ?? []) reserved.add(declaration.name);
+    // join the builtin names as reserved: a config tool colliding with them is
+    // dropped with a warning instead of breaking session startup.
     return loadExternalToolConfigSlots({
       userConfigPath: this.externalToolConfigPath,
       workspaceRoot,
       builtinToolNames: BUILTIN_TOOL_NAMES,
-      reservedToolNames: reserved,
+      reservedToolNames: reservedExternalToolNames(mainSlot?.tools.map(declaration => declaration.name)),
     });
   }
 
