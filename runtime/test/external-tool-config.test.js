@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -11,9 +11,31 @@ import {
   ToolSpec,
   checkExternalToolConfig,
   defaultExternalToolConfigPath,
+  externalToolWarningsFile,
   loadExternalToolConfigSlots,
   reservedExternalToolNames,
+  resolveRindHome,
 } from "../dist/index.js";
+
+// Two tests build a real session through a RuntimeWorker, and a rejected config
+// makes that leave a reminder file under the rind home, which the runtime takes
+// from RIND_HOME. Point it at a temporary directory for the whole file, so a
+// test run never puts a file in the real home. Every load and check in this
+// file names its user config path itself, so nothing else reads the home.
+// `startingHome` is read before the hook runs; the reminder test below checks it.
+const startingHome = resolveRindHome();
+let isolatedHome = "";
+let homeBefore;
+before(() => {
+  isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "rind-ext-tools-home-"));
+  homeBefore = process.env.RIND_HOME;
+  process.env.RIND_HOME = isolatedHome;
+});
+after(() => {
+  if (homeBefore === undefined) delete process.env.RIND_HOME;
+  else process.env.RIND_HOME = homeBefore;
+  fs.rmSync(isolatedHome, { recursive: true, force: true });
+});
 
 function mkWorkspace(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rind-ext-tools-"));
@@ -598,6 +620,44 @@ test("RuntimeWorker: config slot colliding with the main-slot bridge tool degrad
   );
   assert.equal(worker.execution.extraToolSlots(sessionId).length, 0, "colliding config slot dropped");
   assert.ok(worker.execution.externalTool(sessionId) !== null, "main slot untouched");
+});
+
+test("RuntimeWorker: a rejected config leaves its reminder under this file's temporary home, never under the one the process started with", async t => {
+  const { RuntimeWorker } = await import("../dist/server/worker.js");
+  const workspace = mkWorkspace(t);
+  const configPath = writeConfig(t, workspace, "reminder-config.json", {
+    version: 1,
+    services: [
+      {
+        name: "agent",
+        transport: "stdio",
+        command: "/bin/true",
+        tools: [toolDecl("agent", "management")], // collides with the bridge, so it is rejected
+      },
+    ],
+  });
+  const worker = new RuntimeWorker({
+    workspaceRoot: workspace,
+    sessionDir: path.join(workspace, "sessions"),
+    externalToolConfigPath: configPath,
+  });
+  t.after(() => worker.close().catch(() => {}));
+  const bridge = {
+    command: "/bin/true",
+    args: [],
+    env: {},
+    tools: [
+      { name: "agent_management", description: "bridge tool", parameters: { type: "object", properties: {} } },
+    ],
+  };
+  const info = await worker.createConversation({ workspace_root: workspace, external_tools: bridge });
+  await worker.execution.start(String(info.session_id || ""));
+  assert.deepEqual(
+    fs.readdirSync(path.join(isolatedHome, "external-tools-warnings")),
+    [path.basename(externalToolWarningsFile(configPath, isolatedHome))],
+    "one reminder, under the temporary home",
+  );
+  assert.ok(!fs.existsSync(externalToolWarningsFile(configPath, startingHome)), "none under the home the process started with");
 });
 
 test("http transport ignores proxy env: loopback call reaches the server with HTTP_PROXY set", async t => {
