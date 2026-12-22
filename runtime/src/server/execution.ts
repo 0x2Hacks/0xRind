@@ -14,6 +14,7 @@ import {
   createDeferred,
 } from "../domain/cancellation.js";
 import { CancelledError, ProviderError } from "../domain/errors.js";
+import type { ExternalToolIssue } from "../domain/external-tools.js";
 import type { userQuestionRequestedEvent } from "../domain/events.js";
 type UserQuestionRequestedEvent = ReturnType<typeof userQuestionRequestedEvent>;
 import {
@@ -25,7 +26,12 @@ import {
 } from "../domain/models.js";
 import type { ProviderServiceImpl } from "../infrastructure/llm/provider-service.js";
 import { validateSessionId, validateWorkspaceRoot } from "../infrastructure/paths.js";
-import { loadExternalToolConfigSlots } from "../infrastructure/external-tool-config.js";
+import {
+  type LoadedExternalToolConfig,
+  loadExternalToolConfigSlots,
+} from "../infrastructure/external-tool-config.js";
+import { createExternalToolConfigWatch } from "../infrastructure/external-tool-config-watch.js";
+import { publishExternalToolWarnings } from "../infrastructure/external-tool-warnings.js";
 import { type AppSettings, loadSettings } from "../infrastructure/settings.js";
 import { BUILTIN_TOOL_NAMES, ExternalTool } from "../infrastructure/tools/control-tools.js";
 import type { ShellTools } from "../infrastructure/tools/shell-tools.js";
@@ -192,25 +198,64 @@ export class ExecutionCoordinator {
     });
   }
 
-  /** Extra config slots for a workspace; degrades to warnings, never throws. */
-  private resolveExtraToolSlots(workspaceRoot: string, mainSlot?: ExternalTool | null): readonly ExternalTool[] {
-    if (!this.externalToolConfigPath) return [];
+  /**
+   * The config slots for a workspace, loaded exactly the way every session
+   * loads them; degrades to warnings, never throws. Null when no config
+   * path is configured at all.
+   */
+  private loadExtraToolSlots(workspaceRoot: string, mainSlot?: ExternalTool | null): LoadedExternalToolConfig | null {
+    if (!this.externalToolConfigPath) return null;
     // The registry throws on duplicate names, so the main slot's declarations
     // (e.g. the agent-management bridge's "agent_management") join the builtin
     // names as reserved: a config tool colliding with them is dropped with a
     // warning instead of breaking session startup.
     const reserved = new Set<string>(BUILTIN_TOOL_NAMES);
     for (const declaration of mainSlot?.tools ?? []) reserved.add(declaration.name);
-    const loaded = loadExternalToolConfigSlots({
+    return loadExternalToolConfigSlots({
       userConfigPath: this.externalToolConfigPath,
       workspaceRoot,
       builtinToolNames: BUILTIN_TOOL_NAMES,
       reservedToolNames: reserved,
     });
+  }
+
+  /** Extra config slots for a workspace, with the load's warnings on stderr. */
+  private resolveExtraToolSlots(
+    workspaceRoot: string,
+    mainSlot?: ExternalTool | null,
+  ): { slots: readonly ExternalTool[]; loaded: LoadedExternalToolConfig | null } {
+    const loaded = this.loadExtraToolSlots(workspaceRoot, mainSlot);
+    if (!loaded) return { slots: [], loaded: null };
     for (const warning of loaded.warnings) {
       process.stderr.write(warning + "\n");
     }
-    return loaded.slots;
+    return { slots: loaded.slots, loaded };
+  }
+
+  /**
+   * A re-check for a session whose config was rejected: before each turn it
+   * stats the config files and reloads only when one changed, printing what
+   * is new on stderr and republishing the per-source state file.
+   */
+  private createExternalToolConfigRecheck(
+    root: string,
+    mainSlot: ExternalTool | null,
+    first: LoadedExternalToolConfig,
+  ): () => Promise<readonly ExternalToolIssue[] | null> {
+    let lastWarnings = JSON.stringify(first.warnings);
+    const watch = createExternalToolConfigWatch({
+      sourceStamps: first.sourceStamps,
+      reload: () => this.loadExtraToolSlots(root, mainSlot)!,
+      onReload: loaded => {
+        const warnings = JSON.stringify(loaded.warnings);
+        if (warnings !== lastWarnings) {
+          lastWarnings = warnings;
+          for (const warning of loaded.warnings) process.stderr.write(warning + "\n");
+        }
+        publishExternalToolWarnings(loaded);
+      },
+    });
+    return async () => (await watch.check()).rejected;
   }
 
   private syncExternalTool(
@@ -1328,7 +1373,21 @@ export class ExecutionCoordinator {
     // Extra config slots resolve once per container build from the session
     // workspace: TUI, remote, and agent-management sessions all get them, and
     // a broken config degrades to stderr warnings without blocking the start.
-    const extra = this.resolveExtraToolSlots(root, externalTool);
+    const extraConfig = this.resolveExtraToolSlots(root, externalTool);
+    const extra = extraConfig.slots;
+    const loadedConfig = extraConfig.loaded;
+    // A rejected config is also visible outside the session: one best-effort
+    // state file per rejected config file, removed once it loads cleanly.
+    if (loadedConfig) publishExternalToolWarnings(loadedConfig);
+    // Inside the session it becomes the last system message, re-checked before
+    // each turn only while something is rejected.
+    const externalToolNotice =
+      loadedConfig && loadedConfig.rejected.length > 0
+        ? {
+            rejected: loadedConfig.rejected as readonly ExternalToolIssue[],
+            refresh: this.createExternalToolConfigRecheck(root, externalTool, loadedConfig),
+          }
+        : null;
     if (extra.length > 0 || slots.extra.length > 0) {
       this.sessionOptions.set(clean, [{ main: externalTool, extra }, questionEnabled]);
     }
@@ -1368,6 +1427,7 @@ export class ExecutionCoordinator {
       taskNotifications: this.taskNotifications,
       externalTool,
       externalTools: extra,
+      externalToolNotice,
     });
     await container.runtime.initialize();
 

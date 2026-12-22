@@ -87,7 +87,17 @@ import { FileMutationQueue } from "../infrastructure/tools/file-tools.js";
 import { DefaultToolRegistry, type ToolFunctionSchema } from "../infrastructure/tools/registry.js";
 import { ShellTools } from "../infrastructure/tools/shell-tools.js";
 import { WebSessions } from "../infrastructure/tools/web-tools.js";
-import { buildGoalPolicyPrompt, buildSystemPrompt } from "../prompts.js";
+import {
+  EXTERNAL_TOOLS_NOTICE_KIND,
+  buildExternalToolsNotice,
+  buildExternalToolsResolvedNotice,
+  buildGoalPolicyPrompt,
+  buildSystemPrompt,
+} from "../prompts.js";
+import {
+  sameExternalToolRejections,
+  type ExternalToolIssue,
+} from "../domain/external-tools.js";
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -1381,6 +1391,24 @@ export class TurnRunner {
 export const MAX_QUEUED_INPUTS = 4;
 export const MAX_QUEUED_INPUT_CHARS = 8_000;
 
+/**
+ * Makes a session see the external tool config it could not load.
+ *
+ * The notice is the last runtime system message: never persisted, never part
+ * of a compaction summary, rebuilt for every request, and byte-identical
+ * across turns while the rejections are unchanged. A session whose config
+ * loaded cleanly gets none of this.
+ */
+export interface ExternalToolNoticeOptions {
+  /** Rejections found when the container was built. */
+  rejected: readonly ExternalToolIssue[];
+  /**
+   * Re-checks the config before a turn. Resolves to the rejected list now, or
+   * `null` when nothing changed or the check could not tell.
+   */
+  refresh?: (() => Promise<readonly ExternalToolIssue[] | null>) | null;
+}
+
 interface QueuedInput {
   input_id: string;
   text: string;
@@ -1400,6 +1428,10 @@ export class AgentRuntime {
   private runtimeSystemMessages: Array<Record<string, unknown>>;
   private activeContextMessages: Array<Record<string, unknown>> | null = null;
   private readonly skills: SkillTurnCoordinator | null;
+  private externalToolRejections: ExternalToolIssue[];
+  /** Whether this session ever showed the notice (a fixed config then shrinks it to one line). */
+  private externalToolNoticeSeen: boolean;
+  private readonly refreshExternalToolRejections: (() => Promise<readonly ExternalToolIssue[] | null>) | null;
 
   constructor(options: {
     turnRunner: TurnRunner;
@@ -1407,12 +1439,59 @@ export class AgentRuntime {
     goalEnabled?: boolean;
     skills?: SkillTurnCoordinator | null;
     runtimeSystemMessages?: ReadonlyArray<Record<string, unknown>> | null;
+    externalToolNotice?: ExternalToolNoticeOptions | null;
   }) {
     this.turnRunner = options.turnRunner;
     this.sessionStore = options.sessionStore;
     this.goalEnabled = Boolean(options.goalEnabled);
     this.skills = options.skills ?? null;
     this.runtimeSystemMessages = (options.runtimeSystemMessages ?? []).map(m => ({ ...m }));
+    const notice = options.externalToolNotice ?? null;
+    this.externalToolRejections = [...(notice?.rejected ?? [])];
+    this.externalToolNoticeSeen = this.externalToolRejections.length > 0;
+    this.refreshExternalToolRejections = notice?.refresh ?? null;
+    if (this.externalToolRejections.length > 0) {
+      this.runtimeSystemMessages.push({
+        role: "system",
+        content: buildExternalToolsNotice(this.externalToolRejections),
+        _context_kind: EXTERNAL_TOOLS_NOTICE_KIND,
+      });
+    }
+  }
+
+  /**
+   * Put the notice at the tail of the runtime system messages (or drop it).
+   * Only `runtimeSystemMessages` changes: the array the turn runner holds for
+   * the rest of the current turn is left exactly as it built it, and the next
+   * turn rebuilds from here.
+   */
+  private setExternalToolRejections(rejected: readonly ExternalToolIssue[]): void {
+    const rest = this.runtimeSystemMessages.filter(m => m._context_kind !== EXTERNAL_TOOLS_NOTICE_KIND);
+    if (rejected.length > 0) this.externalToolNoticeSeen = true;
+    this.externalToolRejections = [...rejected];
+    const content =
+      rejected.length > 0
+        ? buildExternalToolsNotice(rejected)
+        : this.externalToolNoticeSeen
+          ? buildExternalToolsResolvedNotice()
+          : null;
+    this.runtimeSystemMessages =
+      content === null
+        ? rest
+        : [...rest, { role: "system", content, _context_kind: EXTERNAL_TOOLS_NOTICE_KIND }];
+  }
+
+  /** Before a turn: when the config was rejected, see whether it changed since. */
+  private async refreshExternalToolNotice(): Promise<void> {
+    if (this.externalToolRejections.length === 0 || this.refreshExternalToolRejections === null) return;
+    let current: readonly ExternalToolIssue[] | null = null;
+    try {
+      current = await this.refreshExternalToolRejections();
+    } catch {
+      return;
+    }
+    if (current === null || sameExternalToolRejections(this.externalToolRejections, current)) return;
+    this.setExternalToolRejections(current);
   }
 
   setExternalInstructions(instructions: string): void {
@@ -1420,8 +1499,12 @@ export class AgentRuntime {
       ? [{ role: "system", content: instructions, _context_kind: "external_tools" }]
       : [];
     this.runtimeSystemMessages = [
-      ...this.runtimeSystemMessages.filter(m => m._context_kind !== "external_tools"),
+      ...this.runtimeSystemMessages.filter(
+        m => m._context_kind !== "external_tools" && m._context_kind !== EXTERNAL_TOOLS_NOTICE_KIND,
+      ),
       ...entry,
+      // The rejected-config notice stays last.
+      ...this.runtimeSystemMessages.filter(m => m._context_kind === EXTERNAL_TOOLS_NOTICE_KIND),
     ];
     if (this.activeContextMessages !== null) {
       this.activeContextMessages.splice(
@@ -1705,6 +1788,10 @@ export class AgentRuntime {
           if (!compact) {
             yield startedEvent;
           }
+
+          // Once per turn, before the turn runner takes the context: the notice
+          // then stays byte-identical for every request of this turn.
+          await this.refreshExternalToolNotice();
 
           let totalDurationMs = 0;
           while (true) {
@@ -2020,6 +2107,8 @@ export function buildAgentContainer(options: {
   taskNotifications?: TaskNotifications | null;
   externalTool?: ExternalTool | null;
   externalTools?: readonly ExternalTool[] | null;
+  /** The last runtime system message when config was rejected; see `ExternalToolNoticeOptions`. */
+  externalToolNotice?: ExternalToolNoticeOptions | null;
   contextWindow?: number | null;
 }): AgentContainer {
   configureHttpDispatcher();
@@ -2180,6 +2269,7 @@ export function buildAgentContainer(options: {
     goalEnabled: options.enableGoal ?? false,
     skills,
     runtimeSystemMessages,
+    externalToolNotice: options.externalToolNotice ?? null,
   });
 
   return {

@@ -56,3 +56,26 @@ export function safeIssueIdentifier(value: unknown): string | null {
 export function issueTypeName(value: unknown): string {
   return value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
 }
+
+/**
+ * Whether two rejected lists say the same thing. Compares only the stable,
+ * redacted fields, so a re-check that re-reads an unchanged config produces
+ * "same" and the session notice keeps its exact bytes.
+ */
+export function sameExternalToolRejections(
+  a: readonly ExternalToolIssue[],
+  b: readonly ExternalToolIssue[],
+): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((issue, index) => {
+    const other = b[index]!;
+    return (
+      issue.code === other.code &&
+      issue.source === other.source &&
+      issue.service === other.service &&
+      issue.tool === other.tool &&
+      issue.expected === other.expected &&
+      JSON.stringify(issue.actual) === JSON.stringify(other.actual)
+    );
+  });
+}

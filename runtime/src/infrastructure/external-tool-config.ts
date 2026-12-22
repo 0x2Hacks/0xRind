@@ -64,6 +64,15 @@ export interface LoadedExternalToolConfig {
    * notice a later edit of an already-rejected config.
    */
   sources: string[];
+  /** `sources` as they were when read: what a re-check compares against. */
+  sourceStamps: Record<string, ExternalToolSourceStamp>;
+}
+
+/** Identity of a config file between two reads (mtime and ctime catch edits and chmod). */
+export interface ExternalToolSourceStamp {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
 }
 
 interface ParsedService {
@@ -181,6 +190,7 @@ interface ConfigFileError {
 interface RawConfigFile {
   /** True only for an existing regular file (what `sources` tracks). */
   isFile: boolean;
+  stamp: ExternalToolSourceStamp | null;
   raw: string | null;
   error: ConfigFileError | null;
 }
@@ -190,19 +200,22 @@ function readFileIfPresent(file: string): RawConfigFile {
   try {
     stat = fs.statSync(file);
   } catch {
-    return { isFile: false, raw: null, error: null };
+    return { isFile: false, stamp: null, raw: null, error: null };
   }
   if (!stat.isFile()) {
     return {
       isFile: false,
+      stamp: null,
       raw: null,
       error: { kind: "not_regular", message: "not a regular file", code: null },
     };
   }
+  const stamp: ExternalToolSourceStamp = { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size };
   // The config may carry secrets via env references; refuse world-writable files.
   if (stat.mode & 0o002) {
     return {
       isFile: true,
+      stamp,
       raw: null,
       error: {
         kind: "world_writable",
@@ -212,11 +225,12 @@ function readFileIfPresent(file: string): RawConfigFile {
     };
   }
   try {
-    return { isFile: true, raw: fs.readFileSync(file, "utf8"), error: null };
+    return { isFile: true, stamp, raw: fs.readFileSync(file, "utf8"), error: null };
   } catch (exc) {
     const error = exc as NodeJS.ErrnoException;
     return {
       isFile: true,
+      stamp,
       raw: null,
       error: {
         kind: "unreadable",
@@ -245,13 +259,19 @@ function recordConfigFileError(issues: ExternalToolIssue[], file: string, error:
  * unusable. Returns `null` when there is nothing to parse, exactly like a
  * missing file.
  */
-function readConfigValue(file: string, issues: ExternalToolIssue[], sources: string[]): unknown {
+function readConfigValue(
+  file: string,
+  issues: ExternalToolIssue[],
+  sources: string[],
+  sourceStamps: Record<string, ExternalToolSourceStamp>,
+): unknown {
   const config = readFileIfPresent(file);
   if (!config.isFile) {
     if (config.error) recordConfigFileError(issues, file, config.error);
     return null;
   }
   sources.push(file);
+  sourceStamps[file] = config.stamp!;
   if (config.error) {
     recordConfigFileError(issues, file, config.error);
     return null;
@@ -764,9 +784,10 @@ export function loadExternalToolConfigSlots(options: {
 }): LoadedExternalToolConfig {
   const issues: ExternalToolIssue[] = [];
   const sources: string[] = [];
+  const sourceStamps: Record<string, ExternalToolSourceStamp> = {};
   const reservedToolNames = options.reservedToolNames ?? new Set<string>();
   const userValue = options.userConfigPath
-    ? readConfigValue(options.userConfigPath, issues, sources)
+    ? readConfigValue(options.userConfigPath, issues, sources, sourceStamps)
     : null;
   const userServices = parseServices(userValue, options.userConfigPath ?? "", options.builtinToolNames, reservedToolNames, issues);
 
@@ -799,7 +820,7 @@ export function loadExternalToolConfigSlots(options: {
 
   if (options.workspaceRoot !== null) {
     for (const layerPath of discoverAncestorConfigPaths(options.workspaceRoot, options.userConfigPath, issues)) {
-      const layerValue = readConfigValue(layerPath, issues, sources);
+      const layerValue = readConfigValue(layerPath, issues, sources, sourceStamps);
       const layerServices = parseServices(
         layerValue,
         layerPath,
@@ -868,5 +889,6 @@ export function loadExternalToolConfigSlots(options: {
     rejected,
     notes: issues.filter(issue => issue.kind === "note"),
     sources,
+    sourceStamps,
   };
 }

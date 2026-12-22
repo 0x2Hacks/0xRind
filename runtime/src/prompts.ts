@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ExternalToolIssue } from "./domain/external-tools.js";
 
 function escapeXml(value: string): string {
   return value
@@ -42,6 +43,99 @@ Before writing:
 Use \`write_file\` when the target does not exist. If it exists, read it and use \`edit_file\` to preserve unrelated content.
 Write the target RIND.md when ready, then briefly summarize what you wrote and the target path.
 `;
+}
+
+/**
+ * `_context_kind` of the in-session system message that lists the external
+ * tool config a session could not load. It lives at the tail of the runtime
+ * system messages for the whole session and is never persisted.
+ */
+export const EXTERNAL_TOOLS_NOTICE_KIND = "external_tools_notice";
+
+/** Hard cap for the notice, in characters. Longer lists are folded per file. */
+export const EXTERNAL_TOOLS_NOTICE_MAX_CHARS = 1500;
+
+const EXTERNAL_TOOLS_NOTICE_TAG = "external_tools_notice";
+
+const EXTERNAL_TOOLS_NOTICE_HEAD =
+  "Some external tool services from this workspace's config did NOT load. Their tools are not available in this session; do not claim to have used them. Report this to the user. Do not edit the config files unless the user asks you to.";
+
+const EXTERNAL_TOOLS_NOTICE_FOOT =
+  "A fix takes effect in a new session; until then this notice stays. Full list: `rind external-tools check`.";
+
+/** Room held back for the two folding lines and the closing tag. */
+const EXTERNAL_TOOLS_NOTICE_RESERVE = 96;
+
+/**
+ * The notice shown once a rejected config has been fixed while the session
+ * was running: one line, because the tools still only load in a new session.
+ */
+export function buildExternalToolsResolvedNotice(): string {
+  return `<${EXTERNAL_TOOLS_NOTICE_TAG}>
+The external tool config that was rejected when this session started has been fixed. Its tools load in a NEW session and are still not available in this one.
+</${EXTERNAL_TOOLS_NOTICE_TAG}>`;
+}
+
+/**
+ * List the rejected config inside the session, grouped by config file, within
+ * `maxChars` (which must leave room for the closing tag; the default always
+ * does). Lines are the stderr reasons; a file whose lines no longer fit is
+ * summarised by a count so the model always learns which files are broken.
+ */
+export function buildExternalToolsNotice(
+  rejected: readonly ExternalToolIssue[],
+  options?: { maxChars?: number },
+): string {
+  const maxChars = options?.maxChars ?? EXTERNAL_TOOLS_NOTICE_MAX_CHARS;
+  const bySource = new Map<string, ExternalToolIssue[]>();
+  for (const issue of rejected) {
+    const list = bySource.get(issue.source);
+    if (list) list.push(issue);
+    else bySource.set(issue.source, [issue]);
+  }
+  const line = (issue: ExternalToolIssue): string => {
+    // A file-level line already sits under its path; drop the repeated prefix.
+    const prefix = `[external-tools] skipped config ${issue.source}: `;
+    const reason = issue.message.startsWith(prefix) ? issue.message.slice(prefix.length) : issue.message.replace(/^\[external-tools\] /, "");
+    return `- ${escapeXml(reason)}\n`;
+  };
+
+  const head = `<${EXTERNAL_TOOLS_NOTICE_TAG}>\n${escapeXml(EXTERNAL_TOOLS_NOTICE_HEAD)}\n`;
+  const foot = `\n${EXTERNAL_TOOLS_NOTICE_FOOT}\n</${EXTERNAL_TOOLS_NOTICE_TAG}>`;
+  let budget = maxChars - head.length - foot.length - EXTERNAL_TOOLS_NOTICE_RESERVE;
+
+  let body = "";
+  let foldedFiles = 0;
+  for (const [source, issues] of bySource) {
+    const pathLine = `${escapeXml(source)}\n`;
+    if (budget < pathLine.length) {
+      foldedFiles += 1;
+      continue;
+    }
+    let group = pathLine;
+    let room = budget - pathLine.length;
+    let folded = 0;
+    for (const issue of issues) {
+      const text = line(issue);
+      if (room < text.length) {
+        folded += 1;
+        continue;
+      }
+      group += text;
+      room -= text.length;
+    }
+    if (folded > 0) group += `  (+${folded} more in this file)\n`;
+    body += group;
+    budget = room;
+  }
+  if (foldedFiles > 0) body += `(+${foldedFiles} more config files not shown)\n`;
+
+  const text = head + body + foot;
+  if (text.length <= maxChars) return text;
+  // Only reachable when the fixed head and foot alone exceed `maxChars`:
+  // cut the text and keep the closing tag.
+  const close = `\n</${EXTERNAL_TOOLS_NOTICE_TAG}>`;
+  return `${text.slice(0, Math.max(0, maxChars - close.length - 1))}…${close}`;
 }
 
 export function buildGoalPolicyPrompt(): string {
