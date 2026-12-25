@@ -464,6 +464,10 @@ export async function* pumpModelStreamEvents(options: {
 
 const MAX_STEP_RECOVERY_ATTEMPTS = 3;
 
+// What `resume` may pick up: a turn this Worker never saw end ("running" on disk), or one a
+// previous Worker left marked "interrupted" when it stopped.
+const RECOVERABLE_TURN_STATUSES = new Set(["running", "interrupted"]);
+
 /** Plan-Guard never reminds more than once per turn; after that the turn ends. */
 export const PLAN_GUARD_MAX_FIRES_PER_TURN = 1;
 
@@ -1696,7 +1700,7 @@ export class AgentRuntime {
       const turnState = resume ? await this.sessionStore.getTurnState() : null;
       let turnId: string;
       if (resume) {
-        if (!turnState || turnState.status !== "running") {
+        if (!turnState || !RECOVERABLE_TURN_STATUSES.has(String(turnState.status))) {
           throw new Error("No recoverable turn is available.");
         }
         turnId = String(turnState.turn_id || "");

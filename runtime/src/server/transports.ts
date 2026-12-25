@@ -51,12 +51,14 @@ export class StdioRuntimeServer {
 
   private readonly writer: JsonlWriter;
   private readonly dispatcher: RuntimeDispatcher;
+  private readonly stopOnSigterm: boolean;
 
   constructor(
     worker: RuntimeWorker,
     options?: {
       debug?: boolean;
       goalEnabled?: boolean;
+      stopOnSigterm?: boolean;
     },
   ) {
     this.writer = new JsonlWriter();
@@ -66,6 +68,7 @@ export class StdioRuntimeServer {
       goalEnabled: options?.goalEnabled ?? true,
       allowSessionConfiguration: true,
     });
+    this.stopOnSigterm = options?.stopOnSigterm ?? false;
   }
 
   async run(): Promise<number> {
@@ -130,10 +133,26 @@ export class StdioRuntimeServer {
     process.stdin.on("end", onEnd);
     process.stdin.resume();
 
+    // A supervisor may stop the Worker with SIGTERM directly (an upgrade that signals the host
+    // and its Worker together). Left to the default action that ends the process on the spot,
+    // with every running turn still marked "running" on disk; stopping in order instead lets
+    // each turn write its terminal state. Like the host, only the first signal is caught. Only
+    // the Worker entry point opts in: a host or a test that runs this server inside its own
+    // process keeps its own say over what a signal means for that process.
+    const onStop = (): void => {
+      ingestChain = ingestChain.then(async () => {
+        if (!closed) {
+          await this.dispatcher.submit(null);
+        }
+      });
+    };
+    if (this.stopOnSigterm) process.once("SIGTERM", onStop);
+
     try {
       return await this.dispatcher.serve();
     } finally {
       closed = true;
+      process.off("SIGTERM", onStop);
       process.stdin.off("data", onData);
       process.stdin.off("end", onEnd);
       process.stdin.pause();
@@ -718,6 +737,7 @@ export async function asyncAppServerMain(
       server = new StdioRuntimeServer(worker, {
         debug: args.debug,
         goalEnabled: true,
+        stopOnSigterm: true,
       });
     }
 

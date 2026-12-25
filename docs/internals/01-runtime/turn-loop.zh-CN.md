@@ -29,9 +29,15 @@ AgentRuntime 持有该会话的 turn lock、输入队列、turn_id 和运行状�
 | --- | --- |
 | 执行工具前 | assistant 工具调用已保存，可按 call ID 找到来源 |
 | 再次请求模型前 | 上一步调用与结果闭合，上下文视图有效 |
-| 报告终态时 | 持久 turn_state 能解释完成、失败或取消 |
+| 报告终态时 | 持久 turn_state 能解释完成、失败、取消或中断 |
 
 follow-up 可在同一回合继续采样；后台任务通知或 Goal 由协调器另发起续接。把二者分开，才能解释为什么 UI 一次提交可能有很多增量事件，却不应显示成很多重复用户请求。
+
+## 回合比 Worker 活得久
+
+"running" 是「有一个 Worker 正在驱动这个回合」的声明，也只有 Worker 能收回它。Worker 有序停止时（stdin 结束，或收到 SIGTERM，比如升级时主机与 Worker 一起被发信号），会先取消正在跑的回合，由这些回合自己写下 `cancelled`。Worker 停止时仍有回合没收回尾（某个工具调用一直不返回），或者下一个 Worker 打开的会话里回合仍标着 "running"（它的 Worker 被直接杀死），则把这个回合改标为 `interrupted` 并写明原因。`turn_id` 和 `recovery_attempt` 都保留，所以 `resume` 接续它的方式和接续遗留 "running" 的回合一样。replay 的事件分页会用落盘状态生成一条 `turn_cancelled` 事件来结束这个回合，追进度的客户端不会一直等下去。已经结束的回合不会被改写。这里不会扫描那些再也没被打开的会话：Worker 被直接杀死时留下的状态会一直是 "running"，直到该会话下次被打开做事。
+
+代码入口：[ExecutionCoordinator.close](../../../runtime/src/server/execution.ts)、[JsonlSessionStore.markTurnInterrupted](../../../runtime/src/infrastructure/persistence/session-store.ts)。验证：[回合中断](../../../runtime/test/turn-interruption.test.js)。
 
 代码入口：[AgentRuntime.run_turn](../../../runtime/src/core/turn-runner.ts)、[TurnRunner.run_turn](../../../runtime/src/core/turn-runner.ts)。验证：[异步运行时](../../../runtime/test/context-and-turn.test.js)、[用户流程回归](../../../runtime/test/server-protocol.test.js)。
 

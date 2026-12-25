@@ -29,9 +29,15 @@ Suppose the model first reads a file, then modifies it, and finally answers: wit
 | --- | --- |
 | Before executing a tool | The assistant tool call is saved, and its source can be found by call ID |
 | Before requesting the model again | The previous call and result are closed, and the context view is valid |
-| When reporting the terminal state | The persisted turn_state can explain completion, failure, or cancellation |
+| When reporting the terminal state | The persisted turn_state can explain completion, failure, cancellation, or interruption |
 
 A follow-up can continue sampling within the same turn; background task notifications or Goals have the coordinator start a separate continuation. Only by keeping the two apart can one explain why a single UI submission can produce many incremental events yet should not be rendered as many repeated user requests.
+
+## A turn outlived by its Worker
+
+"running" claims that a Worker is driving the turn, and only a Worker can take that claim back. A Worker that stops in order (its stdin ends, or it receives SIGTERM, as an upgrade that signals host and Worker together does) first cancels the turns it runs, and they write `cancelled` themselves. A Worker that stops with a turn still unwinding (a tool call that never comes back), and the next Worker to open a session whose turn is still marked "running" (its Worker was killed outright), mark that turn `interrupted` instead and say why. `turn_id` and `recovery_attempt` are kept, so `resume` picks the turn up as it picks up one left "running". The event pagination of a replay ends such a turn with a `turn_cancelled` event built from the stored state, so a client catching up is not left waiting. A turn already ended is never rewritten. Nothing sweeps sessions that are never opened again: what a Worker killed outright leaves behind stays "running" until the session is next opened for work.
+
+Code entry points: [ExecutionCoordinator.close](../../../runtime/src/server/execution.ts), [JsonlSessionStore.markTurnInterrupted](../../../runtime/src/infrastructure/persistence/session-store.ts). Verification: [turn interruption](../../../runtime/test/turn-interruption.test.js).
 
 Code entry points: [AgentRuntime.run_turn](../../../runtime/src/core/turn-runner.ts), [TurnRunner.run_turn](../../../runtime/src/core/turn-runner.ts). Verification: [the async runtime](../../../runtime/test/context-and-turn.test.js), [user journey regression](../../../runtime/test/server-protocol.test.js).
 

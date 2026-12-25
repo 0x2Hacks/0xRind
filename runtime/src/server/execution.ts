@@ -1429,6 +1429,11 @@ export class ExecutionCoordinator {
     });
     await container.runtime.initialize();
 
+    // The container is new, so no turn of this session is live in this Worker: a turn still
+    // marked "running" was left behind by a Worker that stopped before it could unwind (a kill
+    // -9, a crash, a power cut). It is not running any more; say so before anything else runs.
+    await container.session_store.markTurnInterrupted();
+
     if (this.closed || this.closedSessions.has(clean)) {
       await closeContainer(container);
       throw new Error("Worker is shutting down.");
@@ -1606,6 +1611,16 @@ export class ExecutionCoordinator {
     });
     if (executions.length > 0) {
       await Promise.all(executions.map(item => closeExecution(item)));
+      // Last word on disk for turns that could not unwind while this Worker stopped: they were
+      // interrupted, and nothing is left to finish them. A turn that did unwind already wrote
+      // its own terminal state and is left alone.
+      await Promise.all(
+        executions.map(item =>
+          item.container.session_store
+            .markTurnInterrupted()
+            .catch(() => {}),
+        ),
+      );
     }
     this.repository.releasePersistedDraft();
     this.eventSinks.length = 0;

@@ -18,7 +18,7 @@ sequenceDiagram
     W-->>S: 历史 + live_turn + tasks + background_wait
 ~~~
 
-常规 replay 读取持久消息和 turn_state，并附上有界的 live_turn 覆盖层；它不启动 Agent。事件分页模式从消息、工具记录和终态重建 durable 事件。after_cursor 只计算对话的持久序号；任务更新不挤占这个光标。客户端应用任务快照时应替换旧状态，避免断连期间漏掉完成事件。
+常规 replay 读取持久消息和 turn_state，并附上有界的 live_turn 覆盖层；它不启动 Agent。事件分页模式从消息、工具记录和终态重建 durable 事件。被停止的 Runtime 留下 `interrupted` 的回合，在这里以一条由落盘状态生成的 `turn_cancelled` 事件结束，并带上原因。after_cursor 只计算对话的持久序号；任务更新不挤占这个光标。客户端应用任务快照时应替换旧状态，避免断连期间漏掉完成事件。
 
 live_turn 只存在于仍活着的 Worker，供界面恢复尚未落盘的文字尾部、工具状态或待答问题；Worker 重启后只能依赖磁盘事实。切换会话或重放不应重新执行工具。
 

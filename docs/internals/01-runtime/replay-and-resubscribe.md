@@ -18,7 +18,7 @@ sequenceDiagram
     W-->>S: history + live_turn + tasks + background_wait
 ~~~
 
-A regular replay reads persisted messages and turn_state, and attaches a bounded live_turn overlay; it does not start an Agent. Event pagination mode rebuilds durable events from messages, tool records, and terminal states. after_cursor counts only the conversation's durable sequence; task updates do not crowd that cursor. When the client applies a task snapshot, it should replace the old state, so a completion event missed during the disconnect is not lost.
+A regular replay reads persisted messages and turn_state, and attaches a bounded live_turn overlay; it does not start an Agent. Event pagination mode rebuilds durable events from messages, tool records, and terminal states. A turn left `interrupted` by a Runtime that stopped ends there with a `turn_cancelled` event built from the stored state, reason included. after_cursor counts only the conversation's durable sequence; task updates do not crowd that cursor. When the client applies a task snapshot, it should replace the old state, so a completion event missed during the disconnect is not lost.
 
 A window opening a conversation asks for its newest messages (`session/replay { tail }`) and receives `message_total` with them, so the interface can say how many earlier messages are hidden and load the previous page on demand (`/history`) instead of transferring the whole conversation. An unbounded replay still returns everything, and `tail` cannot be combined with `start`/`end`.
 

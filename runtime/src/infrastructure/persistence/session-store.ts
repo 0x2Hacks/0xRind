@@ -57,6 +57,10 @@ export const MISSING_TOOL_RESULT_CONTENT =
   "[tool result unavailable] rind was interrupted before this call's " +
   "result was saved; the call may or may not have run.";
 
+// The reason stored on a turn that was still running when the Runtime that owned it stopped.
+// Nothing is left to unwind that turn, so its stored state must stop saying "running".
+export const TURN_INTERRUPTED_REASON = "Runtime stopped before this turn finished.";
+
 const FORK_TITLE_SUFFIX = " (fork)";
 
 export function normalizeName(value: string): string {
@@ -2386,6 +2390,34 @@ export class JsonlSessionStore {
     return state && typeof state === "object" && !Array.isArray(state)
       ? { ...(state as Record<string, unknown>) }
       : null;
+  }
+
+  // A turn still marked "running" whose Runtime is gone or is going for good, and can no longer
+  // count on unwinding it: the stored state then says the turn was interrupted instead. turn_id
+  // and recovery_attempt are kept, which is what lets `resume` pick the turn up again. Returns
+  // whether anything changed; a turn that already reached a terminal state is left alone.
+  async markTurnInterrupted(reason: string = TURN_INTERRUPTED_REASON): Promise<boolean> {
+    const cleanReason = String(reason || "").trim();
+    if (!cleanReason) {
+      throw new Error("Turn interruption requires a reason.");
+    }
+    let changed = false;
+    await this._writeLock.runExclusive(() => {
+      if (!this._sessionMeta) return;
+      const current = this._sessionMeta.turn_state;
+      if (!current || typeof current !== "object" || Array.isArray(current)) return;
+      const state = current as Record<string, unknown>;
+      if (String(state.status || "") !== "running") return;
+      this._sessionMeta.turn_state = {
+        ...state,
+        status: "interrupted",
+        ts: this.nowIso(),
+        reason: cleanReason,
+      };
+      changed = true;
+      this._persistMetaSync();
+    });
+    return changed;
   }
 
   async getGoal(): Promise<GoalRecord | null> {

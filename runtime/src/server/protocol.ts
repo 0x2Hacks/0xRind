@@ -527,6 +527,9 @@ const TERMINAL_EVENT_TYPES: Readonly<Record<string, string>> = {
   failed: "turn_failed",
   cancelled: "turn_cancelled",
   completed: "turn_completed",
+  // A turn cut short by the Runtime stopping never got an event of its own: the replay says
+  // what would have ended it, so a client catching up does not wait on it for ever.
+  interrupted: "turn_cancelled",
 };
 
 function assistantToolCalls(message: Record<string, unknown>): unknown[] {
@@ -655,7 +658,8 @@ function terminalReplayEvent(
   sessionId: string,
 ): Record<string, unknown> | null {
   const state = turnState && typeof turnState === "object" ? turnState : {};
-  const eventType = TERMINAL_EVENT_TYPES[String(state.status || "").trim().toLowerCase()];
+  const status = String(state.status || "").trim().toLowerCase();
+  const eventType = TERMINAL_EVENT_TYPES[status];
   if (!eventType) return null;
   const event: Record<string, unknown> = {
     type: eventType,
@@ -663,7 +667,7 @@ function terminalReplayEvent(
     turn_id: String(state.turn_id || ""),
   };
   const reason = String(state.reason || state.error || "");
-  if (eventType === "turn_failed" && reason) {
+  if (reason && (eventType === "turn_failed" || status === "interrupted")) {
     event.reason = reason;
   }
   return event;

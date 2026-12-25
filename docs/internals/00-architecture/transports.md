@@ -16,7 +16,7 @@ flowchart TB
     D --> W["RuntimeWorker"]
 ~~~
 
-A stdio connection is bound to the Worker it starts: local connections from the CLI and Gateway close stdin and wait for stdout to drain and the process to exit; a normal shutdown waits for the Worker to stop the tasks it owns itself. A WebSocket connection, on the other hand, can disconnect and reconnect, and closing the browser does not automatically kill a long-lived Worker. Desktop isolates the subprocess through Electron main, and preload limits the methods the renderer can call.
+A stdio connection is bound to the Worker it starts: local connections from the CLI and Gateway close stdin and wait for stdout to drain and the process to exit; a normal shutdown waits for the Worker to stop the tasks it owns itself. A stdio Worker that receives SIGTERM stops the same way, as when its stdin ends, so a supervisor that signals host and Worker together still gets an end on record for every turn that was running (see [A turn outlived by its Worker](../01-runtime/turn-loop.md)). A WebSocket connection, on the other hand, can disconnect and reconnect, and closing the browser does not automatically kill a long-lived Worker. Desktop isolates the subprocess through Electron main, and preload limits the methods the renderer can call.
 
 The WebSocket entry point also validates connection credentials; it is not as simple as "swapping stdio for a network port". Subscription, replay, and snapshots at the protocol layer let the view be restored once a long-lived connection drops, while execution semantics stay inside the Worker.
 
@@ -32,6 +32,6 @@ The WebSocket entry point also validates connection credentials; it is not as si
 
 The WebRuntimeServer in the diagram is the standalone Runtime Web mode; the Desktop remote Gateway is a different bridging route. They share protocol semantics, but that does not make authentication, process ownership, and exit flows the same implementation.
 
-Code entry points: [stdio](../../../runtime/src/server/transports.ts), [WebSocket](../../../runtime/src/server/transports.ts), [Desktop bridge](../../../desktop/src/preload/types.ts). Verification: [Web Runtime tests](../../../runtime/test/server-protocol.test.js), [stdio shutdown tests](../../../runtime/src/gateway/transports.ts).
+Code entry points: [stdio](../../../runtime/src/server/transports.ts), [WebSocket](../../../runtime/src/server/transports.ts), [Desktop bridge](../../../desktop/src/preload/types.ts). Verification: [Web Runtime tests](../../../runtime/test/server-protocol.test.js), [stdio shutdown tests](../../../runtime/src/gateway/transports.ts), [a Worker stopped by SIGTERM](../../../runtime/test/turn-interruption.test.js).
 
 [Back to the series map](../README.md)

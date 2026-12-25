@@ -37,6 +37,16 @@ function within<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
+// What the turn of a session came to, as far as a look at the session says (`session/replay` with
+// end: 0). A turn that nothing runs any more and that never reached an end of its own (still
+// "running" as the Runtime that stopped left it, or "interrupted" as the next one marked it) was
+// cut short: to the member that is a failure to look at, not a turn still going. So is a session
+// that has no turn on record. What runs now is not judged: `active` keeps it as it is.
+export function turnOutcomeOf(look: { live_turn?: { status?: string } | null; turn_state?: { status?: string } | null }, active: boolean): string | undefined {
+  const outcome = look.live_turn?.status || look.turn_state?.status;
+  return !active && (!outcome || outcome === "running" || outcome === "interrupted") ? "failed" : outcome;
+}
+
 export async function startServer(options: { home?: string; repoRoot: string; runtimePath?: string; serviceNonce?: string; idleTtlMs?: number; stopWhenIdle?: boolean; onShutdown?: () => void }) {
   const startedAt = new Date().toISOString();
   const recordNonce = options.serviceNonce || randomUUID();
@@ -134,10 +144,8 @@ export async function startServer(options: { home?: string; repoRoot: string; ru
           const externalTools = await sessionToolsFor(current);
           const replay = await runtime!.request("session/replay", { session_id: current.runtimeSessionId, end: 0, ...(externalTools ? { external_tools: externalTools } : {}) });
           const active = replay.live_turn?.status === "running" || (replay.background_wait?.count || 0) > 0;
-          const rawOutcome = replay.live_turn?.status || replay.turn_state?.status;
-          const outcome = !active && (!rawOutcome || rawOutcome === "running") ? "failed" : rawOutcome;
           await service.request({ kind: "user" }, "reconcileSession", { requestId: "observe-" + randomBytes(12).toString("hex"), sessionId: current.id, connected: replay.hosted === true,
-            active, needsInput: !!replay.live_turn?.question, outcome });
+            active, needsInput: !!replay.live_turn?.question, outcome: turnOutcomeOf(replay, active) });
         } catch (error) {
           const missing = (error as { code?: string })?.code === "SessionNotFound";
           if (!closing && (!runtime || missing)) {

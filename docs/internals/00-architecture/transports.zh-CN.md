@@ -16,7 +16,7 @@ flowchart TB
     D --> W["RuntimeWorker"]
 ~~~
 
-stdio 连接与其启动的 Worker 绑定：CLI 和 Gateway 的本地连接关闭 stdin、等待 stdout 排空与进程退出；正常 shutdown 要等待 Worker 自己停止拥有的任务。WebSocket 连接则可以断开和重连，浏览器关闭不会自动杀掉常驻 Worker。Desktop 通过 Electron main 隔离子进程，preload 限制 renderer 可调用的方法。
+stdio 连接与其启动的 Worker 绑定：CLI 和 Gateway 的本地连接关闭 stdin、等待 stdout 排空与进程退出；正常 shutdown 要等待 Worker 自己停止拥有的任务。stdio Worker 收到 SIGTERM 时也走同样的停止流程，与 stdin 结束一致，所以同时给主机和 Worker 发信号的监管脚本，仍能让每个在跑的回合留下终态（见[回合比 Worker 活得久](../01-runtime/turn-loop.zh-CN.md)）。WebSocket 连接则可以断开和重连，浏览器关闭不会自动杀掉常驻 Worker。Desktop 通过 Electron main 隔离子进程，preload 限制 renderer 可调用的方法。
 
 WebSocket 入口还要验证连接凭证；它不是“把 stdio 换成网络端口”这么简单。协议层的订阅、重放和快照让长连接中断后仍能恢复视图，而执行语义保持在 Worker 内。
 
@@ -32,6 +32,6 @@ WebSocket 入口还要验证连接凭证；它不是“把 stdio 换成网络端
 
 图中的 WebRuntimeServer 是独立 Runtime Web 模式；Desktop 远程 Gateway 则是另一条桥接路线。它们共用协议语义，不能据此把认证、进程归属和退出流程画成完全相同的实现。
 
-代码入口：[stdio](../../../runtime/src/server/transports.ts)、[WebSocket](../../../runtime/src/server/transports.ts)、[Desktop bridge](../../../desktop/src/preload/types.ts)。验证：[Web Runtime 测试](../../../runtime/test/server-protocol.test.js)、[stdio 关闭测试](../../../runtime/src/gateway/transports.ts)。
+代码入口：[stdio](../../../runtime/src/server/transports.ts)、[WebSocket](../../../runtime/src/server/transports.ts)、[Desktop bridge](../../../desktop/src/preload/types.ts)。验证：[Web Runtime 测试](../../../runtime/test/server-protocol.test.js)、[stdio 关闭测试](../../../runtime/src/gateway/transports.ts)、[Worker 收到 SIGTERM 停止](../../../runtime/test/turn-interruption.test.js)。
 
 [返回系列地图](../README.zh-CN.md)
